@@ -9,13 +9,13 @@
   <img src="https://img.shields.io/badge/License-AGPL_v3-blue">
 </p>
 
-> **Status: development preview.** The rebuild runs end to end on a development machine (Twitch intake, edit, captions, dual export), but it has no installer or release yet. The downloads on the [Releases](https://github.com/koellmann/Clipline/releases) page (up to v0.2.6) are the older one-screen app. Screenshots are coming.
+> **Status: development preview.** The rebuild runs end to end on a development machine (Twitch intake, edit, captions, dual export), but it has no installer or release yet. The downloads on the [Releases](https://github.com/koellmann/Clipline/releases) page (up to v0.2.6) are the older app, before the rebuild. Screenshots are coming.
 
 ---
 
 ## What changed
 
-Clipline used to be a one-screen "cut a vertical short" tool. It has been rebuilt into a full editor with a Premiere-style timeline, and the Twitch side now feeds that editor directly.
+Clipline used to be a smaller "cut a vertical short" tool that took a clip through five steps, from opening a video to rendering. It has been rebuilt into a full editor with a Premiere-style timeline, and the Twitch side now feeds that editor directly.
 
 Instead of writing a video editor from scratch, Clipline is built on top of [FilmCraft](https://github.com/storytold/filmcraft), an open-source, clean-room reimplementation of a Premiere-style editor written in Rust. FilmCraft does the editing, playback, compositing and rendering. Clipline adds everything around it that is specific to streamers: getting clips in, linking two formats to one edit, captions, creator presets and delivery.
 
@@ -90,7 +90,7 @@ Download the archive from the `archive_url` in `vendor/filmcraft/pin.json`, then
 
 `creator_desktop.py` starts the Creator Library. The editor, Twitch intake, caption profiles and export are each switched on by passing a runtime manifest that points at the exact local tools to use. Without them the library still opens, with those features off.
 
-The classic one-screen app still runs with `python desktop.py`.
+The older five-step app still runs with `python desktop.py`.
 
 ## Where things are stored
 
