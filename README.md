@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/License-AGPL_v3-blue">
 </p>
 
-> **Status: development preview.** The rebuild runs end to end on a development machine (Twitch intake, edit, captions, dual export), but there is no installer or tagged release yet. Screenshots are coming.
+> **Status: development preview.** The rebuild runs end to end on a development machine (Twitch intake, edit, captions, dual export), but it has no installer or release yet. The downloads on the [Releases](https://github.com/koellmann/Clipline/releases) page (up to v0.2.6) are the older one-screen app. Screenshots are coming.
 
 ---
 
@@ -76,7 +76,7 @@ Full attributions and licenses: [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.tx
 
 ## Running it
 
-There is no installer yet. To run from source you need Python 3.10+, the Rust toolchain FilmCraft requires (1.95+), and a FilmCraft build prepared from the pinned archive and patch.
+The rebuild has no installer yet. To run it from source you need Python 3.10+, the Rust toolchain FilmCraft requires (1.95+), and a FilmCraft build prepared from the pinned archive and patch.
 
 ```bash
 git clone https://github.com/koellmann/Clipline.git
@@ -99,7 +99,7 @@ The classic one-screen app still runs with `python desktop.py`.
 
 ## Roadmap
 
-- Installer and a tagged release.
+- Installer and a first release of the rebuild.
 - Linked transitions and title styling from Creator Kits.
 - Screenshots and a short demo.
 
