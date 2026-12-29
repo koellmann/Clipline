@@ -1,6 +1,6 @@
 name: Build & Release EXE
 
-# Tag-driven release: pushing a tag like `v0.1.1` builds the desktop EXE
+# Tag-driven release for v0 only: pushing a tag like `v0.1.1` builds the desktop EXE
 # on Windows and uploads it to the GitHub release for that tag. If the
 # release doesn't exist yet, the job creates it with auto-generated
 # notes from the git log.
@@ -12,7 +12,7 @@ name: Build & Release EXE
 on:
   push:
     tags:
-      - 'v*'
+      - 'v0.*'
   workflow_dispatch:
     inputs:
       tag:
