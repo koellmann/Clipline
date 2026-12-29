@@ -392,11 +392,17 @@ class KitSetupBinding:
         self.new = QPushButton('New Creator Kit')
         self.new.setProperty('primary', True)
         self.new.clicked.connect(self.create)
+        self.signature = QPushButton('New Signature 4K Kit…')
+        self.signature.clicked.connect(self.create_signature)
         self.revise = QPushButton('Revise selected version')
         self.revise.clicked.connect(self.edit)
+        self.edit_look = QPushButton('Edit Kit Look (CC & LUTs) in FilmCraft')
+        self.edit_look.clicked.connect(self.open_template_in_filmcraft)
         row = QHBoxLayout()
         row.addWidget(self.new)
+        row.addWidget(self.signature)
         row.addWidget(self.revise)
+        row.addWidget(self.edit_look)
         row.addStretch()
         self.panel = QWidget(window)
         self.panel.setLayout(row)
@@ -412,7 +418,77 @@ class KitSetupBinding:
         self.panel.setVisible(visible)
         available = window.action_allowed(self) and not self.active
         self.new.setEnabled(available)
+        has_editor = getattr(window, 'editor_binding', None) is not None
+        self.signature.setEnabled(available and has_editor)
         self.revise.setEnabled(available and window.selected_entry() is not None)
+        self.edit_look.setEnabled(available and window.selected_entry() is not None and has_editor)
+
+    def create_signature(self):
+        """One-click Signature 4K Vertical Creator Kit (Square 1:1 or Tall 4:5)."""
+        from PySide6.QtWidgets import QInputDialog
+        from native.services.signature_kit import SIGNATURE_STYLES, create_and_register_signature_kit
+        from native.services.vod_slicer import probe_media_streams
+
+        binding = getattr(self.window, 'editor_binding', None)
+        if self.active or binding is None:
+            return
+        helper = getattr(binding.controller, 'helper', None)
+        if helper is None:
+            self.window.message.setText('Native FilmCraft Creator Kit helper is not configured.')
+            return
+        seed_path, _ = QFileDialog.getOpenFileName(
+            self.window, 'Select a sample stream clip (1080p or 4K MP4)', '', 'Videos (*.mp4 *.mkv *.mov)'
+        )
+        if not seed_path:
+            return
+        labels = [label_text for _, label_text in SIGNATURE_STYLES]
+        chosen_label, ok = QInputDialog.getItem(
+            self.window, 'Signature 4K Vertical Style', 'Gameplay layout style:', labels, 0, False
+        )
+        if not ok:
+            return
+        layout_style = next(key for key, text in SIGNATURE_STYLES if text == chosen_label)
+        name, ok = QInputDialog.getText(
+            self.window, 'Creator Kit Name', 'Kit name:', text=f'Signature 4K ({layout_style})'
+        )
+        if not ok or not name.strip():
+            return
+
+        def operation(_job):
+            probe = probe_media_streams(Path(seed_path))
+            setup, _receipt = create_and_register_signature_kit(
+                self.window.library,
+                helper_exe=helper.path,
+                seed_media=Path(seed_path),
+                name=name.strip(),
+                source_width=probe.width,
+                source_height=probe.height,
+                layout_style=layout_style,
+            )
+            return f'Created {setup.descriptor["name"]} v{setup.version} (2160×3840 4K Vertical).'
+
+        self.window._action(operation, 'Building native Signature 4K Creator Kit…')
+
+    def open_template_in_filmcraft(self):
+        """Open the selected Kit's .fcproj template in FilmCraft to tune Lumetri CC & LUTs."""
+        import subprocess
+        entry = self.window.selected_entry()
+        binding = getattr(self.window, 'editor_binding', None)
+        if self.active or entry is None or binding is None:
+            return
+        editor_exe = getattr(binding.controller, 'editor', None)
+        if editor_exe is None:
+            self.window.message.setText('Native FilmCraft editor runtime is not configured.')
+            return
+
+        def load_and_launch(_job):
+            setup = self.service.load(entry.id, entry.revision)
+            if not setup.template_path:
+                raise ValueError('This Kit version has no FilmCraft template file.')
+            subprocess.Popen([str(editor_exe.path), str(setup.template_path)])
+            return f'Opened {Path(setup.template_path).name} in FilmCraft. Save your Lumetri CC / LUTs, then Revise this Kit to version it.'
+
+        self.window._action(load_and_launch, 'Opening Kit template in FilmCraft…')
 
     def create(self):
         if self.active or not self.window.acquire_action(self):

@@ -50,6 +50,7 @@ PORT_BUSY_SENTINEL = "LOOPBACK_PORT_BUSY"
 # No scopes needed: listing your own VODs/clips uses public Helix reads, and a
 # bare user token still identifies the caller via /helix/users.
 DEFAULT_SCOPES = ""
+VOD_MARKER_SCOPE = "user:read:broadcast"
 
 _SESSION_KEY = "twitch_session"
 

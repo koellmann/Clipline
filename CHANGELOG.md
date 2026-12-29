@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-28
+
+Clipline now uses the FilmCraft timeline editor and keeps your edits in a local
+Creator Library. Edit a Twitch moment once, then export landscape and portrait
+versions, with portrait output up to 4K.
+
+### Added
+
+- Find moments in Twitch clips and past broadcasts, or start with a local video.
+- Generate captions locally, review individual words and their timing, and edit
+  accepted captions on the timeline.
+- Save facecam layouts, color settings, and vocabulary in Creator Kits. Add
+  opening hooks and closing calls to action in the editor.
+- Install Clipline on Windows x64 or run it from a portable ZIP. Both packages
+  include the editor and FFmpeg.
+
+### Fixed
+
+- The first screen no longer labels the initial stream lookup as a retry.
+
+### Windows SmartScreen
+
+The installer and portable app are unsigned. Windows SmartScreen may show
+a warning when you first open either one.
+
 ## [0.2.6] - 2026-09-04
 
 The signature flow, built: **create a vertical clip from a VOD moment** — facecam

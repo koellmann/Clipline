@@ -30,8 +30,11 @@ class CreatorKitSetup:
             path = library.asset(asset).path if asset else ''
             return KitSetup(descriptor, path, kit_id, version)
 
-    def save(self, *, name, vocabulary, profiles, template_path, kit_id=None, version=None):
-        """Replace editable fields only; unowned properties and bindings stay canonical."""
+    def save(self, *, name, vocabulary, profiles, template_path, kit_id=None, version=None, facecam=True):
+        """Replace editable fields only; unowned properties and bindings stay canonical.
+
+        ``facecam`` False is a layout for recordings without a camera.
+        """
         self.workspace.require_background()
         if not isinstance(template_path, str) or not template_path or Path(template_path).suffix.lower() != '.fcproj':
             raise LibraryError('Choose the shared Filmcraft editing template (.fcproj).')
@@ -72,7 +75,7 @@ class CreatorKitSetup:
                     profile['regions'] = {**deepcopy(foreign), **{
                         role: rect for role, rect in profile.get('regions', {}).items()
                         if role in ('gameplay', 'facecam')}}
-                if not {'gameplay', 'facecam'} <= set(profile.get('regions', {})):
+                if not ({'gameplay', 'facecam'} if facecam else {'gameplay'}) <= set(profile.get('regions', {})):
                     raise LibraryError('Draw both Gameplay and Facecam regions for each OBS scene.')
             descriptor.update(name=name, vocabulary=vocabulary, layout_profiles=merged)
             # Validate metadata before registering a file so invalid forms leave no assets.

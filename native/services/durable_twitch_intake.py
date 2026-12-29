@@ -14,7 +14,7 @@ from native.core.twitch_inbox import TwitchClip, timestamp_identity
 from native.services.caption_worker.evidence import canonical, digest, hash_file
 from native.services.caption_worker.client import write_once
 from native.services.native_export_client import ExportExecution, ExportCancelled
-from native.services.durable_native_exports import ExportOwnershipError, identifier
+from native.services.durable_native_exports import ExportOwnershipError, identifier, process_identity
 from native.services.twitch_intake_client import TwitchIntakeClient, IntakeError, PROFILE
 from native.services.twitch_publication import VerifiedTwitchPublication, PublicationGuardError
 
@@ -45,6 +45,7 @@ class DurableTwitchIntake:
         row=library.connection.execute('PRAGMA database_list').fetchone()
         if not row or not row[2]: raise IntakeError('PERSISTENT_LIBRARY_REQUIRED')
         self.database=Path(row[2]).resolve()
+        self._write('owners',self.owner_id,process_identity())
 
     def _background(self):
         if threading.current_thread() is threading.main_thread():

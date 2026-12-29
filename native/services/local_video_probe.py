@@ -2,11 +2,18 @@
 from pathlib import Path
 import json,sys,threading,time,uuid
 from native.core.creator_library import _fingerprint,LibraryError
-from native.services.caption_audio import CaptionAudioPreparer,_path,_source_read_guard,MAX_SOURCE
+from native.services.caption_audio import CaptionAudioPreparer,_path,_source_read_guard
 from native.services.caption_worker.client import ExecutionUncertain,write_once
 from native.services.caption_worker.evidence import hash_file
 from native.services.tools import TOOLS
-from native.services.twitch_intake_client import classify_probe
+from native.services.twitch_intake_client import MOMENT_SOURCE_PROFILE,classify_probe
+
+MOMENT_FORMAT=(f'A Moment source is an H.264 MP4 up to {MOMENT_SOURCE_PROFILE["max_duration_us"]//60_000_000} minutes and '
+    f'{MOMENT_SOURCE_PROFILE["max_bytes"]//1024**3} GiB, with square pixels and optional mono or stereo AAC audio.')
+
+
+class OutsideMomentFormat(LibraryError):
+    """The file is not a Moment source as it is. It may still be convertible."""
 
 
 class LocalVideoProbe(CaptionAudioPreparer):
@@ -37,14 +44,16 @@ class LocalVideoProbe(CaptionAudioPreparer):
                 raise ExecutionUncertain('Check or stop the original source inspection first',self,self._directory)
             self._check_python()
             cancel=cancel or threading.Event();started=time.monotonic()
+            # Hashing dominates for large sources; allow 30 s plus 1 s per 20 MiB.
+            limit=30+asset.bytes/(20*1024**2)
             def checkpoint():
                 if cancel.is_set():raise LibraryError('Source inspection cancelled.')
-                if time.monotonic()-started>30:raise LibraryError('Source inspection exceeded its 30-second limit.')
+                if time.monotonic()-started>limit:raise LibraryError('Source inspection took too long and was stopped.')
             source=_path(asset.path)
             if not Path(self.ffprobe).is_absolute() or not Path(self.ffprobe).is_file():
                 raise LibraryError('FFprobe is unavailable. Install the local FFmpeg tools, then restart Clipline.')
             probe=_path(self.ffprobe)
-            if source.stat().st_size>MAX_SOURCE:raise LibraryError('This local profile supports files up to 2 GiB.')
+            if source.stat().st_size>MOMENT_SOURCE_PROFILE['max_bytes']:raise OutsideMomentFormat(MOMENT_FORMAT)
             directory=Path(output_root)/str(uuid.uuid4());directory.mkdir(parents=True,exist_ok=False)
             self._directory=directory;self._last_observation=None
             self._source_guard=_source_read_guard(source)
@@ -53,7 +62,7 @@ class LocalVideoProbe(CaptionAudioPreparer):
             raw=self._tool([str(probe),'-v','error','-protocol_whitelist','file','-format_whitelist','mov',
                 '-show_streams','-show_format','-of','json',str(source)],'local-video',directory=directory,commands=commands,checkpoint=checkpoint)
             def invalid(_):raise LibraryError('The source probe returned a non-finite value.')
-            facts=classify_probe(json.loads(raw,parse_constant=invalid))
+            facts=classify_probe(json.loads(raw,parse_constant=invalid),max_duration_us=MOMENT_SOURCE_PROFILE['max_duration_us'])
             checkpoint()
             if _fingerprint(source)[1:]!=(asset.sha256,asset.bytes) or hash_file(probe)!=probe_hash:
                 raise LibraryError('The local source or probe changed during inspection.')
@@ -67,6 +76,6 @@ class LocalVideoProbe(CaptionAudioPreparer):
             if self.has_unsettled and not isinstance(exc,ExecutionUncertain):
                 raise ExecutionUncertain(exc,self,self._directory) from exc
             if isinstance(exc,ValueError) and not isinstance(exc,LibraryError):
-                raise LibraryError('Choose an H.264 MP4 up to 180 seconds, with square pixels and optional mono/stereo AAC audio.') from exc
+                raise OutsideMomentFormat(MOMENT_FORMAT) from exc
             raise
         finally:self._busy.release()

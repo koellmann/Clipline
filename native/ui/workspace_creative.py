@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (
     QCheckBox,QComboBox,QDialog,QDoubleSpinBox,QFormLayout,QHBoxLayout,QLabel,QLineEdit,
     QPushButton,QVBoxLayout,
 )
-from native.services.workspace_creative import PATTERNS,TitleDraft,WorkspaceCreative
+from native.services.workspace_creative import PATTERNS,TITLE_STYLES,TitleDraft,WorkspaceCreative
 from native.ui import theme
 
 def label(text):
@@ -39,8 +39,12 @@ class CreativeDialog(QDialog):
         self.pattern=QComboBox();self.pattern.currentIndexChanged.connect(self._pattern);form.addRow('Pattern',self.pattern)
         self.text=QLineEdit();self.text.setMaxLength(160);self.text.setAccessibleName('Approved authored title');form.addRow('Wording',self.text)
         self.composition=QComboBox();form.addRow('Composition',self.composition)
-        self.duration=QDoubleSpinBox();self.duration.setRange(.25,5);self.duration.setSingleStep(.25);self.duration.setValue(2);self.duration.setSuffix(' seconds');form.addRow('Duration',self.duration)
-        self.position=QComboBox();self.position.addItem('Top','top');self.position.addItem('Bottom','bottom');form.addRow('Placement',self.position)
+        self.duration=QDoubleSpinBox();self.duration.setRange(.25,10);self.duration.setSingleStep(.25);self.duration.setValue(3.5);self.duration.setSuffix(' seconds');form.addRow('Duration',self.duration)
+        self.position=QComboBox();self.position.addItem('Upper-middle (Hook)','upper_middle');self.position.addItem('Top','top');self.position.addItem('Bottom','bottom');form.addRow('Placement',self.position)
+        self.style=QComboBox()
+        for style_id, style_name in TITLE_STYLES:
+            self.style.addItem(style_name, style_id)
+        form.addRow('Style', self.style)
         self.destination=QLineEdit();self.destination.setMaxLength(2048);self.destination.setPlaceholderText('https://twitch.tv/your-channel');form.addRow('Destination',self.destination)
         self.evidence=label('');body.addWidget(self.evidence)
         self.confirm=QCheckBox('This matches the footage');body.addWidget(self.confirm)
@@ -67,7 +71,7 @@ class CreativeDialog(QDialog):
 
     def draft(self):
         return TitleDraft(self.kind.currentData(),self.pattern.currentData()[0],self.text.text(),self.confirm.isChecked(),
-            self.duration.value(),self.position.currentData(),self.destination.text())
+            self.duration.value(),self.position.currentData(),self.destination.text(),self.style.currentData())
 
     def controls(self):
         ready=not self.binding.host.busy and self.context is not None and self.context.token is not None
@@ -105,7 +109,7 @@ class CreativeCompanionBinding(QObject):
         super().__init__(host.window)
         self.host=host;self.service=WorkspaceCreative(host.controller);self.dialog=None
         self.button=QPushButton('Hook / CTA');self.button.clicked.connect(self.open)
-        host.panel.layout().addWidget(self.button)
+        host.actions.insertWidget(host.actions.indexOf(host.facecam_punch),self.button)
         self.controls()
 
     def controls(self):

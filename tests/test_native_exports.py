@@ -84,7 +84,7 @@ def fixture_runtime(self,envelope,directory,*,cancel,timeout,verify_native,execu
         terminal={'finished':True,'offlineMedia':[],'result':{'frames':3}}
         capture['outputs'].append({'composition':mode,'sequence':sequence,'path':str(path),'facts':f})
         native['outputs'].append({'composition':mode,'sequence':sequence,'path':str(path),'facts':f,'job':sequence,'terminal':terminal})
-        outputs.append({'composition':mode,'sequence_id':sequence,'path':str(path),'sha256':h,'bytes':path.stat().st_size,'facts':f,'native_job':sequence,'terminal':terminal,'probe':{'path':str(probe_path),'sha256':hash_file(probe_path)},'decode':{'path':str(decode_path),'sha256':hash_file(decode_path)}})
+        outputs.append({**({'loudness':{**envelope['loudness'],'applied':True}} if 'loudness' in envelope else {}),'composition':mode,'sequence_id':sequence,'path':str(path),'sha256':h,'bytes':path.stat().st_size,'facts':f,'native_job':sequence,'terminal':terminal,'probe':{'path':str(probe_path),'sha256':hash_file(probe_path)},'decode':{'path':str(decode_path),'sha256':hash_file(decode_path)}})
     capture_path=directory/'native-capture.json';write_once(capture_path,capture)
     execution.register(FixtureStoppedProcess());cleanup=execution.stop()
     result={'schema':1,'state':'completed','process_disposition':'stopped','scopes':cleanup['scopes'],'engine':envelope['engine'],'snapshot_sha256':envelope['snapshot']['sha256'],'capture_sha256':hash_file(capture_path),'native':native,'outputs':outputs}
@@ -178,7 +178,7 @@ def test_other_heavy_job_blocks_render_admission(case,monkeypatch):
     monkeypatch.setattr(NativeExportClient,'run',lambda *a,**k:pytest.fail('heavy slot bypassed'))
     assert background(case) is None
 
-@pytest.mark.parametrize('timeout',[0,True,float('nan'),float('inf'),3601])
+@pytest.mark.parametrize('timeout',[0,True,float('nan'),float('inf'),12*3600+1])
 def test_invalid_deadline_leaves_queued_job_unclaimed(case,timeout):
     with CreatorLibrary(case['database']) as library:job=submit(case,owner(case,library))
     with pytest.raises(ExportJobError):background(case,timeout=timeout)

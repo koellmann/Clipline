@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import socket
 import time
 import uuid
@@ -16,6 +17,8 @@ import uuid
 
 MAX_REQUEST = 4 * 1024 * 1024
 MAX_REPLY = 32 * 1024 * 1024
+TOKEN = re.compile(r"[0-9a-f]{64}")
+STARTING = "FilmCraft is still starting; send the request again"
 
 
 class BridgeError(RuntimeError):
@@ -24,6 +27,10 @@ class BridgeError(RuntimeError):
 
 class EditorUnavailable(BridgeError):
     """No connection was established; no command was sent by this call."""
+
+
+class EditorStarting(EditorUnavailable):
+    """The editor is listening but refused the request undispatched; it may be sent again."""
 
 
 class OutcomeUnknown(BridgeError):
@@ -61,14 +68,17 @@ def _finite_json(value):
 
 
 class FilmcraftBridge:
-    def __init__(self, port: int, *, timeout: float = 10.0, max_reply: int = MAX_REPLY):
+    def __init__(self, port: int, *, token: str | None = None, timeout: float = 10.0, max_reply: int = MAX_REPLY):
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("A valid native editor port is required")
         if type(timeout) not in (float, int) or not math.isfinite(timeout) or not 0 < timeout <= 60:
             raise ValueError("The native call deadline must be finite and within 60 seconds")
         if type(max_reply) is not int or not 1 <= max_reply <= MAX_REPLY:
             raise ValueError("The native reply limit is outside the supported range")
+        if token is not None and not (isinstance(token, str) and TOKEN.fullmatch(token)):
+            raise ValueError("The native control token must be 64 lowercase hex characters")
         self.port = port
+        self._token = token
         self.timeout = timeout
         self.max_reply = max_reply
 
@@ -89,7 +99,10 @@ class FilmcraftBridge:
         request_id = str(uuid.uuid4())
         try:
             _finite_json(params)
-            payload = json.dumps({"id": request_id, "method": method, "params": params},
+            request = {"id": request_id, "method": method, "params": params}
+            if self._token is not None:
+                request["token"] = self._token
+            payload = json.dumps(request,
                                  ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
         except (TypeError, RecursionError, UnicodeError) as exc:
             raise ValueError("Native parameters must be finite UTF-8 JSON data") from exc
@@ -132,6 +145,8 @@ class FilmcraftBridge:
                 # The server's UI wait can expire while the queued edit still runs.
                 if reason == "timeout":
                     raise ValueError("The native server stopped waiting for the command")
+                if reason == STARTING:
+                    raise EditorStarting("The local native editor is still starting")
                 raise NativeCommandError(request_id, method, reason)
             except NativeCommandError:
                 raise

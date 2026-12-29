@@ -78,7 +78,6 @@ def test_runtime_entrypoint_passes_helper_through_real_window_binding_service_an
     monkeypatch.setattr(EditorRuntime, 'controller', lambda *args, **kwargs: object())
     monkeypatch.setattr('native.ui.workspace_editor.EditorCompanionBinding', lambda *args: SimpleNamespace())
     monkeypatch.setattr('native.ui.workspace_creative.CreativeCompanionBinding', lambda *args: object())
-    monkeypatch.setattr('native.ui.workspace_transitions.TransitionCompanionBinding', lambda *args: object())
     monkeypatch.setattr('native.services.local_video_probe.TOOLS', SimpleNamespace(ffprobe=str(ffprobe)))
     monkeypatch.setattr(sys, 'frozen', True, raising=False)
     monkeypatch.setattr(sys, 'executable', str(gui))

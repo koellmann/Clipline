@@ -277,14 +277,33 @@ class SafeCloseTests(unittest.TestCase):
         self.assertEqual(session.quit_calls, 0)
         self.assertEqual(self.store.load().document, session.saved)
 
-    def test_missing_receipt_after_real_scope_zero_keeps_barrier(self):
+    def test_crashed_editor_keeps_barrier_until_the_moment_opens_again(self):
+        def crash(session):
+            (session.path.parent / 'editor-owner.lock').write_bytes(b'0')
+            session.closed = True
+            outcome = self.check()
+            self.assertEqual((outcome.state, outcome.message), ('closed', subject.CRASHED))
+            self.assertTrue(outcome.app_close_allowed)
+            self.assertTrue((self.store.directory / 'editor-lifecycle.json').is_file())
+
         self.open()
-        self.sessions[0].closed = True
-        outcome = self.check()
-        self.assertTrue(outcome.requires_reconciliation)
-        self.assertFalse(outcome.app_close_allowed)
-        self.assertTrue((self.store.directory / 'editor-lifecycle.json').is_file())
+        crash(self.sessions[0])
         self.assertEqual(self.store.load(), self.seed)
+        self.assertEqual(self.open().state, 'open')
+        self.assertEqual(self.sessions[1].path.read_bytes(), self.seed.document)
+
+        saved = b'OPAQUE SAVE THAT NEVER REACHED THE LIBRARY'
+        self.sessions[1].path.write_bytes(saved)
+        crash(self.sessions[1])
+        recovered = self.open()
+        self.assertEqual((recovered.state, recovered.message), ('open', subject.RECOVERED))
+        self.assertEqual(self.sessions[2].path.read_bytes(), saved)
+        self.assertEqual(self.store.load(), self.seed)
+
+        self.assertEqual(self.checkpoint().state, 'open')
+        crash(self.sessions[2])
+        self.assertNotIn('Clipline opened that save', self.open().message)
+        self.assertEqual(self.sessions[3].path.read_bytes(), self.store.load().document)
 
     def test_native_receipt_cannot_prove_unknown_process_scope(self):
         self.open()

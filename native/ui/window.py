@@ -274,7 +274,7 @@ class MainWindow(QMainWindow):
         self._runner.run(
             ytdlp_download,
             TOOLS.ytdlp,
-            TOOLS.ffmpeg_dir,
+            TOOLS.ffmpeg_location,
             url,
             DOWNLOADS_DIR,
             on_progress=lambda msg: self._jobs_label.setText(msg),

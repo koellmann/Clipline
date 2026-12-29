@@ -275,18 +275,20 @@ def check_receipt(receipt, request, request_sha, output, document):
         require(name != 'landscape' or width * 9 == height * 16, 'Landscape canvas is not 16:9')
         require(name != 'portrait' or width * 16 == height * 9, 'Portrait canvas is not 9:16')
         slots = composition.get('slots')
-        require(isinstance(slots, list) and 1 <= len(slots) <= 2, 'Unsupported native role slots')
+        require(isinstance(slots, list) and 1 <= len(slots) <= 3, 'Unsupported native role slots')
         roles = set()
         for slot in slots:
-            require(isinstance(slot, dict) and slot.get('role') in ('gameplay', 'facecam')
-                    and slot['role'] not in roles and slot['role'] in profile['regions']
+            # The backdrop is a blurred copy of the same source, so it has no layout region of its own.
+            require(isinstance(slot, dict) and slot.get('role') in ('gameplay', 'facecam', 'backdrop')
+                    and slot['role'] not in roles
+                    and (slot['role'] == 'backdrop' or slot['role'] in profile['regions'])
                     and integer(slot.get('video_track'), 1) and integer(slot.get('prototype_clip'), 1),
                     'Native role differs from the canonical profile')
             role = slot['role']
             roles.add(role)
             require((role == 'gameplay' and integer(slot.get('audio_track'), 1)
                      and integer(slot.get('prototype_audio'), 1))
-                    or (role == 'facecam' and slot.get('audio_track') is None
+                    or (role != 'gameplay' and slot.get('audio_track') is None
                         and slot.get('prototype_audio') is None), 'Native role audio policy differs')
         require('gameplay' in roles and (expected_roles is None or roles == expected_roles),
                 'Native compositions have inconsistent roles')
@@ -299,7 +301,7 @@ def check_receipt(receipt, request, request_sha, output, document):
     require(isinstance(owners, list) and len(owners) == 1 and isinstance(owners[0], dict),
             'Native linked owner differs')
     owner = owners[0]
-    require(type(owner.get('schema')) is int and owner['schema'] == 2
+    require(type(owner.get('schema')) is int and owner['schema'] == (3 if 'backdrop' in expected_roles else 2)
             and integer(owner.get('owner'), 1) and owner['owner'] == sequences['shared']
             and isinstance(owner.get('sequences'), dict)
             and all(integer(value, 1) for value in owner['sequences'].values())

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication
 
 from native.services.workspace_library import LibraryPage, LibraryEntry
 from native.services.workspace_intake import SourceView
+from native.services.workspace_editor import EditorOutcome
 from native.ui.creator_library import CreatorLibraryWindow
 from native.ui.workspace_intake import IntakeCompanionBinding
 from native.ui.workspace_editor import EditorCompanionBinding
@@ -134,8 +135,7 @@ def test_authorize_only_selected_clip_and_no_automatic_download(app,window):
     assert window._action_owner is None
 
 def editor_state():
-    return SimpleNamespace(can_checkpoint=True,can_close_editor=True,can_cleanup=False,
-        app_close_allowed=False,requires_reconciliation=False,message='Open')
+    return EditorOutcome('open','Open',can_checkpoint=True,can_close_editor=True,app_close_allowed=False)
 
 def test_editor_and_source_share_action_gate(app,window):
     window,intake,controller=window
@@ -165,18 +165,27 @@ def test_both_cli_manifests_are_opt_in(app,tmp_path):
     import creator_desktop
     fake=SimpleNamespace(library=object(),show=lambda:None)
     intake=SimpleNamespace(client_id='public')
-    editor=SimpleNamespace(controller=lambda library:object())
-    with (patch.object(creator_desktop,'CreatorLibraryWindow',return_value=fake),
+    built=[]
+    def controller(library,*,caption_runtime,export_runtime):
+        built.append((library,caption_runtime,export_runtime));return object()
+    editor=SimpleNamespace(controller=controller,python=tmp_path/'python.exe')
+    with (patch.object(creator_desktop,'CreatorLibraryWindow',return_value=fake) as window,
           patch.object(QApplication,'exec',return_value=0),
           patch('native.services.editor_runtime.load_editor_runtime',return_value=editor) as load_editor,
           patch('native.services.intake_runtime.load_intake_runtime',return_value=intake) as load_intake,
+          patch('native.services.caption_runtime.load_caption_runtimes') as load_captions,
+          patch('native.services.export_runtime.load_export_runtime') as load_export,
           patch('native.ui.workspace_editor.EditorCompanionBinding') as editor_binding,
+          patch('native.ui.workspace_creative.CreativeCompanionBinding'),
           patch('native.services.workspace_intake.WorkspaceIntakeController') as intake_controller,
           patch('native.ui.workspace_intake.IntakeCompanionBinding') as intake_binding):
         assert creator_desktop.main(['--workspace',str(tmp_path),'--runtime-manifest',str(tmp_path/'editor.json'),
              '--intake-runtime-manifest',str(tmp_path/'intake.json')])==0
         load_editor.assert_called_once_with(tmp_path/'editor.json')
         load_intake.assert_called_once_with(tmp_path/'intake.json')
+        load_captions.assert_not_called();load_export.assert_not_called()
+        window.assert_called_once_with(tmp_path,probe_python=editor.python)
+        assert built==[(fake.library,None,None)]
         intake_controller.assert_called_once_with(fake.library,intake)
         assert fake.intake_binding is intake_binding.return_value
         assert fake.editor_binding is editor_binding.return_value
@@ -247,8 +256,8 @@ def test_minimum_window_keeps_one_source_row_visible(app,window):
 @pytest.mark.parametrize('opened',[False,True],ids=['idle-editor','open-editor'])
 def test_combined_bindings_scroll_without_overlap_and_keep_task_identity(app,window,opened):
     window,intake,controller=window
-    state=SimpleNamespace(can_checkpoint=opened,can_close_editor=opened,can_cleanup=False,
-        app_close_allowed=not opened,requires_reconciliation=False,message='Open editor' if opened else 'No editor open')
+    state=EditorOutcome('open' if opened else 'idle','Open editor' if opened else 'No editor open',
+        can_checkpoint=opened,can_close_editor=opened,app_close_allowed=not opened)
     editor_controller=SimpleNamespace(status=lambda:state,save_and_close=lambda **kwargs:None,
         checkpoint=lambda:state,check_close=lambda:state,recover_working=lambda:state,cleanup=lambda:state)
     editor=EditorCompanionBinding(window,editor_controller);window.editor_binding=editor

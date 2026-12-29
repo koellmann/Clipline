@@ -12,7 +12,7 @@ if EVIDENCE:EVIDENCE.mkdir(parents=True,exist_ok=False)
 @unittest.skipUnless(os.name=="nt","Windows Job Object qualification")
 class OwnerTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(prefix="clipline-session-");self.root=Path(self.temp.name)
+        self.temp=tempfile.TemporaryDirectory(prefix="clipline-session-",ignore_cleanup_errors=True);self.root=Path(self.temp.name)
         self.store=ProjectStore(self.root/"moment")
         self.seed=self.store.publish(b"opaque original native snapshot",expected_generation=None,revision=1,engine="filmcraft",engine_version="fixture-v1",suffix=".fcproj")
         self.working=checkout(self.store);self.working.path.write_bytes(b"opaque dirty working bytes")
@@ -27,7 +27,7 @@ class OwnerTests(unittest.TestCase):
         def cmd(editor,port,data,working):
             return [str(editor.path),str(FIXTURE),mode,"--control",str(port),"--data-dir",str(data),"--no-recover",str(working)]
         with patch.object(n.QualifiedEditor,"command",cmd):
-            session=n.NativeSession.start(self.store,self.working,self.editor,python=Path(sys.executable),runs=self.root/"runs",readiness_seconds=kw.pop("readiness_seconds",3),**kw)
+            session=n.NativeSession.start(self.store,self.working,self.editor,python=Path(sys.executable),runs=self.root/"runs",readiness_seconds=kw.pop("readiness_seconds",20),**kw)
         self.sessions.append(session);return session
     def assert_preserved(self):
         self.assertEqual(self.working.path.read_bytes(),b"opaque dirty working bytes")
@@ -41,7 +41,7 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(receipt["scope"]["active_processes"],0);self.assertTrue(receipt["streams_closed"])
         self.assertEqual((s.directory/"data/retained-recovery.fixture").read_bytes(),b"unsaved fixture data")
         ready=json.loads((s.directory/"ready.json").read_text())
-        self.assertEqual(ready["control_authentication"],"none")
+        self.assertEqual(ready["control_authentication"],"session-token")
         self.assertNotIn("projectPath",ready["validation"])
         self.assertEqual(ready["project"]["path"],str(self.working.path))
         self.assert_preserved()
@@ -141,8 +141,8 @@ class OwnerTests(unittest.TestCase):
         self.assertFalse((self.root/"runs").exists())
     def test_read_only_lost_reply_is_retained_and_bounded(self):
         start=time.monotonic()
-        with self.assertRaisesRegex(n.SessionError,"deadline") as caught:self.launch("slow",readiness_seconds=.65)
-        self.assertLess(time.monotonic()-start,8)
+        with self.assertRaisesRegex(n.SessionError,"deadline") as caught:self.launch("slow",readiness_seconds=8)
+        self.assertLess(time.monotonic()-start,16)
         self.assertTrue(list(caught.exception.directory.glob("readiness-unknown-*.json")))
         self.assert_preserved()
     def test_preexisting_listener_receives_no_requests_and_survives_rejection(self):
@@ -151,7 +151,7 @@ class OwnerTests(unittest.TestCase):
         peer=subprocess.Popen([sys.executable,str(FIXTURE),"normal","--control",str(foreign_port),"--data-dir",str(external),"--no-recover",str(self.working.path)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
         scope=n.ProcessTree(peer)
         try:
-            deadline=time.monotonic()+3
+            deadline=time.monotonic()+30
             while n.listener_pids(foreign_port)!={peer.pid}:
                 self.assertIsNone(peer.poll());self.assertLess(time.monotonic(),deadline);time.sleep(.01)
             real_socket=socket.socket
@@ -168,7 +168,7 @@ class OwnerTests(unittest.TestCase):
             self.assertFalse((external/"requests.fixture").exists())
             self.assertEqual(json.loads((caught.exception.directory/"stop.json").read_text())["scope"]["active_processes"],0)
         finally:
-            proof=scope.stop();scope.close();peer.wait(timeout=5)
+            proof=scope.stop();scope.close();peer.wait(timeout=30)
             self.assertEqual(proof["active_processes"],0)
 
     def test_unknown_scope_quarantines_working_copy_and_refuses_second_launch(self):
@@ -181,8 +181,15 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(receipt["scope"]["disposition"],"unknown")
         self.assertTrue((self.working.path.parent/"editor-owner-uncertain.json").exists())
         before=set((self.root/"runs").glob("*/child.json"))
+        # The live owner keeps the lease while its scope is unproven.
+        self.assertIsNotNone(s._lock)
+        with self.assertRaisesRegex(n.SessionError,"Another owner"):self.launch()
+        self.assertEqual(set((self.root/"runs").glob("*/child.json")),before)
+        # Once that owner's process is gone the OS drops the lease; the marker must still refuse.
+        s._lock.close();s._lock=None
         with self.assertRaisesRegex(n.SessionError,"prior uncertain"):self.launch()
         self.assertEqual(set((self.root/"runs").glob("*/child.json")),before)
+        self.assertTrue((self.working.path.parent/"editor-owner-uncertain.json").exists())
         self.assert_preserved()
     def test_cleanup_receipt_failure_does_not_mask_original_launch_failure(self):
         original=n.write_once

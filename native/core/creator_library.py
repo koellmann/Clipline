@@ -313,6 +313,7 @@ class CreatorLibrary:
             self.jobs = DurableJobs(self.connection)
             self._install_moment_origin_schema()
             self._install_local_origin_schema()
+            self._install_source_slice_schema()
             install_moment_caption_schema(self.connection)
             self.caption_selections = MomentCaptionSelections(self)
         except Exception:
@@ -412,6 +413,30 @@ class CreatorLibrary:
                 "CREATE TRIGGER IF NOT EXISTS moment_local_origins_match BEFORE INSERT ON moment_local_origins WHEN NOT EXISTS (SELECT 1 FROM moments JOIN assets ON assets.id=moments.source_asset_id WHERE moments.id=NEW.moment_id AND moments.source_asset_id=NEW.asset_id AND assets.sha256=NEW.source_sha256 AND assets.bytes=NEW.source_bytes AND moments.kit_id=NEW.kit_id AND moments.kit_version=NEW.kit_version) OR EXISTS(SELECT 1 FROM moment_twitch_origins WHERE moment_id=NEW.moment_id) BEGIN SELECT RAISE(ABORT,'Local origin must match the Moment source and Kit'); END",
             )
             for statement in statements:self.connection.execute(statement)
+
+    def _install_source_slice_schema(self):
+        # Additive: where a converted Moment source came from (recording or VOD, requested and actual range).
+        with self._write():
+            for statement in (
+                "CREATE TABLE IF NOT EXISTS source_slices (asset_id TEXT PRIMARY KEY REFERENCES assets(id), origin TEXT NOT NULL CHECK(json_valid(origin)))",
+                "CREATE TRIGGER IF NOT EXISTS source_slices_no_update BEFORE UPDATE ON source_slices BEGIN SELECT RAISE(ABORT,'Source slice origins are immutable'); END",
+                "CREATE TRIGGER IF NOT EXISTS source_slices_no_delete BEFORE DELETE ON source_slices BEGIN SELECT RAISE(ABORT,'Source slice origins are immutable'); END",
+            ):self.connection.execute(statement)
+
+    def register_source_slice(self, path, origin: dict) -> Asset:
+        """Register a converted Moment source together with its origin record."""
+        if not isinstance(origin, dict) or origin.get('schema') != 1 or origin.get('kind') not in ('local-recording', 'twitch-vod'):
+            raise LibraryError('Invalid source slice origin')
+        asset = self.register_asset(path)
+        if (origin.get('slice') or {}).get('sha256') != asset.sha256:
+            raise FingerprintMismatch('The converted source differs from its origin record')
+        with self._write():
+            self.connection.execute('INSERT OR IGNORE INTO source_slices VALUES (?,?)', (asset.id, _json(origin)))
+        return asset
+
+    def source_slice(self, asset_id: str) -> dict | None:
+        row = self.connection.execute('SELECT origin FROM source_slices WHERE asset_id=?', (asset_id,)).fetchone()
+        return None if row is None else json.loads(row['origin'])
 
     def twitch_clip(self, clip_id: str) -> TwitchClip:
         _name(clip_id, "clip ID")
@@ -685,7 +710,7 @@ class CreatorLibrary:
             duration = facts['duration']
             if not isinstance(duration,str) or len(duration)>64:raise ValueError()
             fraction = Fraction(duration)*1_000_000
-            if not 0 < fraction <= 180_000_000:raise ValueError()
+            if not 0 < fraction <= 12 * 3600 * 1_000_000:raise ValueError()
             bound = fraction.numerator//fraction.denominator
         except (TypeError,KeyError,ValueError,ZeroDivisionError) as exc:
             raise LibraryError('Verified local source duration is unavailable.') from exc

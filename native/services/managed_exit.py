@@ -9,14 +9,19 @@ import json
 import os
 from pathlib import Path
 import re
+import time
+from types import SimpleNamespace
 import uuid
 
 from native.services.caption_audio import _source_read_guard
 from native.services.native_checkpoint import MAX_DOCUMENT
 
 
-MAX_RECEIPT = 256 * 1024
+MAX_RECEIPT = 17 * 1024**2
 MAX_BARRIER = 2 * 1024**2
+LAUNCH_GRACE_SECONDS = 120
+# An editor that ends by itself needs about two seconds after it seals its receipt.
+EXIT_GRACE_SECONDS = 5
 
 
 class ExitEvidenceError(ValueError):
@@ -102,11 +107,13 @@ class Lifecycle:
                 and value.get('nonce') == self.nonce, 'Another lifecycle barrier owns this Moment')
         return value
 
-    def reserve(self, snapshot, working, facts):
+    def reserve(self, snapshot, working, facts, *, recovered=False):
         value = {'schema': 1, 'nonce': self.nonce, 'state': 'launch_pending',
                  'facts': facts, 'working': str(working.path),
                  'generation': snapshot.generation, 'revision': snapshot.revision,
-                 'initial_sha256': snapshot.sha256}
+                 'initial_sha256': hashlib.sha256(bounded(working.path, MAX_DOCUMENT)).hexdigest()}
+        if recovered:
+            value['recovered'] = 'unopened'
         data = encoded(value)
         require(len(data) <= MAX_BARRIER, 'Lifecycle facts exceed their bound')
         with self.store._writer():
@@ -137,6 +144,106 @@ class Lifecycle:
             archive = self.store.directory / ('editor-lifecycle-' + self.nonce + '.settled.json')
             write_new(archive, encoded(value))
             self.path.unlink()
+
+
+def _held(path, barrier):
+    """Whether another process still owns this working copy's lease, or is about to take it."""
+    import msvcrt
+    if not path.exists():
+        return time.time() - barrier.stat().st_mtime < LAUNCH_GRACE_SECONDS
+    with path.open('r+b') as stream:
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return True
+        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+    return False
+
+
+def finished_but_running(session, validate):
+    """Whether the editor still runs although its sealed exit is complete, so that ending it can lose nothing.
+
+    This is the same check of the receipt, its files and their identities that publication makes.
+    """
+    try:
+        path = Path(session.managed_exit['directory']) / 'receipt.json'
+        if time.time() - path.stat().st_mtime < EXIT_GRACE_SECONDS:
+            return False
+        with read_exit(session) as (receipt, _):
+            validate(receipt['initialIdentity'])
+            validate(receipt['savedContent']['identity'])
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def left_no_receipt(session):
+    """Whether an editor that ended did so without its normal close: it crashed or was stopped."""
+    return session.managed_exit is None or not (Path(session.managed_exit['directory']) / 'receipt.json').exists()
+
+
+def _sealed_document(value, working, validate):
+    """The project an editor saved and sealed before Clipline could settle its exit, or None."""
+    if value.get('state') not in ('open', 'quit_pending') or not isinstance(value.get('run'), str):
+        return None
+    ended = SimpleNamespace(path=working, initial_hash=value.get('initial_sha256'), managed_exit={
+        'directory': str(Path(value['run']) / 'managed-exit'), 'nonce': value['nonce'],
+        'manifest_sha256': value.get('manifest_sha256')})
+    try:
+        with read_exit(ended) as (receipt, document):
+            validate(receipt['initialIdentity'])
+            validate(receipt['savedContent']['identity'])
+            return document if receipt['state'] == 'saved' else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def release_abandoned(store, validate):
+    """Settle the barrier of an editor that ended while Clipline was not there to settle it.
+
+    The operating system drops the lease when its owner dies, and the owner's job
+    object ends the editor with it. A saved and sealed exit is published here, as a
+    normal close would do. A save that the editor made but did not seal is returned,
+    for the caller to open and check. The working copy stays on disk either way.
+    """
+    path = store.directory / 'editor-lifecycle.json'
+    if not path.exists():
+        return None
+    with store._writer():
+        value = strict_json(bounded(path, MAX_BARRIER))
+        require(isinstance(value, dict) and value.get('schema') == 1 and isinstance(value.get('nonce'), str)
+                and str(uuid.UUID(value['nonce'])) == value['nonce'], 'The saved editor state is unreadable')
+        working = Path(value.get('working', '')).resolve()
+        require(working.is_relative_to((store.directory / 'working').resolve()),
+                'The saved editor state names a file outside this Moment')
+        require(not _held(working.parent / 'editor-owner.lock', path), 'This Moment is open in another Clipline window, or it closed a moment ago. Try again in two minutes.')
+        current = store.load()
+        require(current is not None, 'The saved edit of this Moment is missing from the library')
+        based = current.generation == value.get('generation') and current.revision == value.get('revision')
+        content = bounded(working, MAX_DOCUMENT) if working.is_file() and working.stat().st_size else None
+        document = _sealed_document(value, working, validate)
+        stored = document is not None and hashlib.sha256(document).hexdigest() == current.sha256
+        newer = None
+        if document is None and content is not None:
+            digest = hashlib.sha256(content).hexdigest()
+            recovered, checkpointed = value.get('recovered'), value.get('checkpoint_working_sha256')
+            # A recovered save that never opened is not tried twice; one that did open is still outside the library.
+            untouched = based and (recovered == 'unopened' or digest == checkpointed
+                                   or checkpointed is None and recovered is None and digest == value.get('initial_sha256'))
+            if not untouched and digest != current.sha256:
+                newer = content
+        require(stored or based or document is None and newer is None,
+                f'Clipline cannot tell which edit of this Moment is the latest one, so it did not open it. '
+                f'To go on from the version in the library, move this file to another folder, then open the Moment again: {working}')
+    if document is not None and not stored:
+        current = store.publish(document, expected_generation=current.generation, revision=current.revision + 1,
+                                engine=current.engine, engine_version=current.engine_version, suffix='.fcproj')
+    with store._writer():
+        value.update(state='settled', outcome='recovered' if newer is not None else 'abandoned' if document is None else 'saved',
+                     final_generation=current.generation, final_revision=current.revision)
+        write_new(store.directory / ('editor-lifecycle-' + value['nonce'] + '.settled.json'), encoded(value))
+        path.unlink()
+    return newer
 
 
 @contextmanager

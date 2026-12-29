@@ -7,6 +7,8 @@ import re
 import uuid
 
 from native.core.creator_library import CreatorLibrary
+from native.services.abandoned_claims import release_abandoned_claims
+from native.services.failure_messages import export_failure
 from native.services.durable_native_exports import DurableNativeExports
 from native.services.native_captions import read_native_pin
 
@@ -19,6 +21,10 @@ class ExportDelivery:
     originals: tuple = ()
     evidence: str = ''
     can_cleanup: bool = False
+
+
+def delivery_folder_name(title, suffix):
+    return 'Clipline - ' + (re.sub(r'[^\w .()-]', '', title).strip(' .')[:70] or 'Moment') + ' - ' + suffix
 
 
 def copy_exclusive(source, destination, expected):
@@ -65,7 +71,11 @@ class WorkspaceExports:
         if self.execution is None and self.runner is not None:
             self.execution = next((owner for owner in self.runner._executions.values() if not owner.closed), None)
 
-    def run(self, folder, *, cancel, progress=lambda message: None):
+    def run(self, folder, *, cancel, progress=lambda message: None, compositions=None, loudness=True):
+        selected = list(compositions) if compositions else ['landscape', 'portrait']
+        if not selected or any(c not in ('landscape', 'portrait') for c in selected):
+            self._view = ExportDelivery('blocked', 'Select at least one composition to export.', can_cleanup=self.unsettled)
+            return self.status()
         values = []
         def operation():
             if self.blocked:
@@ -80,7 +90,7 @@ class WorkspaceExports:
                 return
             progress('Saving the current edit...')
             saved_identity = self.editor._checkpoint_open()
-            try: values.append(self._render(target, cancel, progress, saved_identity))
+            try: values.append(self._render(target, cancel, progress, saved_identity, compositions=selected, loudness=loudness))
             except BaseException as error:
                 self._retain(error)
                 self.blocked = self.job is not None
@@ -91,7 +101,8 @@ class WorkspaceExports:
         self._view = values[0] if values else ExportDelivery('blocked', result.message, can_cleanup=self.unsettled)
         return self.status()
 
-    def _render(self, target, cancel, progress, saved_identity):
+    def _render(self, target, cancel, progress, saved_identity, *, compositions=None, loudness=True):
+        selected = list(compositions) if compositions else ['landscape', 'portrait']
         e = self.editor
         snapshot = e._view.snapshot
         revision, links = e._inspect()
@@ -106,9 +117,11 @@ class WorkspaceExports:
             self.runner = DurableNativeExports(library, self.directory, self.client)
             self.job = self.runner.submit(snapshot, project_id=e._facts.moment.id,
                 kit_pin={'kit_id': e._facts.kit.kit_id, 'version': e._facts.kit.version},
-                accepted_pin=pin, owners=links, compositions=['landscape', 'portrait'],
+                accepted_pin=pin, owners=links, compositions=selected, loudness=loudness,
                 idempotency_key=str(uuid.uuid4()))
-            progress('Rendering landscape and portrait from the saved edit...')
+            release_abandoned_claims(library.connection, e.workspace.directory)
+            label = ' and '.join(selected)
+            progress(f'Rendering {label} from the saved edit...')
             result = self.runner.run_next(job_id=self.job['id'], cancel=cancel)
             if result is None:
                 if cancel.is_set():
@@ -120,13 +133,15 @@ class WorkspaceExports:
             self.job = result.job
             if result.job['state'] != 'completed':
                 self.blocked = result.job['state'] == 'interrupted'
-                return ExportDelivery(result.job['state'],
-                    'Export did not complete. The original files and evidence are retained; no files were delivered.',
-                    evidence=str(self.directory / 'executions' / result.job['output_set_id']), can_cleanup=self.unsettled)
+                evidence = self.directory / 'executions' / result.job['output_set_id']
+                message = {'cancelled': 'Export cancelled. No files were saved.',
+                           'interrupted': 'The export stopped, but Clipline cannot confirm that its program ended. No files were saved. '
+                                          'Restart Clipline, then export again.',
+                           }.get(result.job['state']) or export_failure(evidence, self._fault()) + ' No files were saved.'
+                return ExportDelivery(result.job['state'], message, evidence=str(evidence), can_cleanup=self.unsettled)
             progress('Verifying both completed files...')
             receipt = self.runner.completed_receipt(self.job['id'])
-        title = re.sub(r'[^\w .()-]', '', e._facts.moment.title).strip(' .')[:70] or 'Moment'
-        folder = target / ('Clipline - ' + title + ' - ' + str(uuid.uuid4())[:8])
+        folder = target / delivery_folder_name(e._facts.moment.title, str(uuid.uuid4())[:8])
         folder.mkdir(exist_ok=False)
         paths, errors = [], []
         outputs = receipt['runtime']['outputs']
@@ -142,6 +157,10 @@ class WorkspaceExports:
                 'Saved ' + str(len(paths)) + ' of 2 files. ' + ' '.join(errors) + ' Verified originals remain available below.',
                 tuple(paths), originals, evidence)
         return ExportDelivery('completed', 'Landscape and portrait are ready.', tuple(paths), originals, evidence)
+
+    def _fault(self):
+        settlement = self.runner.jobs.settlement(self.job['id'])
+        return self.runner._read('results', settlement['result_ref'])['fault'] or ''
 
     def cleanup(self):
         values = []

@@ -29,6 +29,7 @@ def real_owner(directory, original=None):
     owner.port, owner.child_pid = 12345, 77
     owner.process = SimpleNamespace(poll=Mock(return_value=None))
     owner.tree = SimpleNamespace()
+    owner._control_token = 'a' * 64
     owner._bridge = session_module.SessionBridge(owner)
     return owner
 

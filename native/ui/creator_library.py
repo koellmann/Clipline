@@ -6,11 +6,12 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QSortFilterProx
 from PySide6.QtWidgets import (
     QAbstractItemView, QDateEdit, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLayout,
     QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
-    QScrollArea, QTableView, QVBoxLayout, QWidget,
+    QScrollArea, QStackedWidget, QTableView, QVBoxLayout, QWidget,
 )
 
 from native.services.workspace_library import LibraryPage, WorkspaceLibrary
 from native.ui import theme
+from native.ui.start_screen import StartScreen
 from native.workers import JobRunner
 
 
@@ -87,6 +88,7 @@ class CreatorLibraryWindow(QMainWindow):
         self._action_busy = False
         self._action_owner = None
         self._cancel = None
+        self._edit_next = None
         self.setWindowTitle('Clipline · Creator Library')
         self.resize(1180, 780)
         self.setMinimumSize(760, 600)
@@ -107,14 +109,21 @@ class CreatorLibraryWindow(QMainWindow):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setWidget(body)
-        self.setCentralWidget(self.scroll)
+        self.pages = QStackedWidget()
+        self.setCentralWidget(self.pages)
         self.content_layout = layout = QVBoxLayout(body)
         layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(14)
         brand = QLabel('Clipline')
         brand.setProperty('title', True)
-        layout.addWidget(brand)
+        heading = QHBoxLayout()
+        heading.addWidget(brand)
+        heading.addStretch()
+        back = QPushButton('Back to start')
+        back.clicked.connect(lambda: self.pages.setCurrentWidget(self.start))
+        heading.addWidget(back)
+        layout.addLayout(heading)
         nav = QHBoxLayout()
         self.nav = {}
         for key in ('clips', 'moments', 'kits', 'assets'):
@@ -235,14 +244,23 @@ class CreatorLibraryWindow(QMainWindow):
         self.kit_binding = KitSetupBinding(self)
         from native.ui.source_moment_preparation import MomentPreparationBinding
         self.moment_preparation_binding = MomentPreparationBinding(self, python=probe_python)
+        from native.ui.vod_slicer_dialog import VodSliceBinding
+        self.vod_slice_binding = VodSliceBinding(self)
+        from native.ui.batch_exports import BatchExportBinding
+        self.batch_binding = BatchExportBinding(self)
+        self.start = StartScreen(directory, open_library=lambda: self.pages.setCurrentWidget(self.scroll),
+                                 edit_moment=self._edit_moment)
+        self.pages.addWidget(self.start)
+        self.pages.addWidget(self.scroll)
         self.load_view('clips')
 
+    def selected_entries(self):
+        rows = sorted(self.proxy.mapToSource(index).row() for index in self.table.selectionModel().selectedRows())
+        return [self.model.entries[row] for row in rows]
+
     def selected_entry(self):
-        rows = self.table.selectionModel().selectedRows()
-        if not rows:
-            return None
-        index = self.proxy.mapToSource(rows[0])
-        return self.model.entries[index.row()]
+        entries = self.selected_entries()
+        return entries[0] if len(entries) == 1 else None
 
     def action_allowed(self, owner):
         return self._action_owner is None or self._action_owner is owner
@@ -262,7 +280,7 @@ class CreatorLibraryWindow(QMainWindow):
             self._controls()
 
     def _controls(self):
-        for name in ('editor_binding', 'intake_binding', 'kit_binding', 'moment_preparation_binding'):
+        for name in ('editor_binding', 'intake_binding', 'kit_binding', 'moment_preparation_binding', 'batch_binding'):
             binding = getattr(self, name, None)
             if binding is not None:
                 binding._gate_changed()
@@ -301,6 +319,8 @@ class CreatorLibraryWindow(QMainWindow):
         self.hint.setText('Loading ' + VIEWS[kind][0].lower() + '…')
         self.hint.show()
         self.table.setEnabled(False)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection if kind == 'moments'
+                                    else QAbstractItemView.SelectionMode.SingleSelection)
         for key, button in self.nav.items():
             button.setChecked(key == kind or kind == 'versions' and key == 'kits')
         self._controls()
@@ -338,6 +358,9 @@ class CreatorLibraryWindow(QMainWindow):
                     self.table.selectRow(self.proxy.mapFromSource(self.model.index(row,0)).row())
                     break
         self._controls()
+        if page.kind == 'moments' and self._edit_next is not None and page.context == self._edit_next:
+            self._edit_next = None
+            self._open_moment()
 
     def _page_error(self, error, request):
         if request == self._request:
@@ -384,6 +407,11 @@ class CreatorLibraryWindow(QMainWindow):
         entry = self.selected_entry()
         if entry and self.kind == 'kits':
             self.load_view('versions', entry.id)
+
+    def _edit_moment(self, moment):
+        self.pages.setCurrentWidget(self.scroll)
+        self._edit_next = moment
+        self.load_view('moments', moment)
 
     def _open_moment(self):
         entry = self.selected_entry()
@@ -449,6 +477,7 @@ class CreatorLibraryWindow(QMainWindow):
     def closeEvent(self, event):
         if self.runner._jobs or self._action_busy:
             self._cancel_action()
+            self.pages.setCurrentWidget(self.scroll)
             self.message.setText('A library operation is finishing. Close this window after it finishes.')
             event.ignore()
         else:

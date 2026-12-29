@@ -6,7 +6,7 @@ fetched on demand at runtime into a per-user runtime directory
 
 ## Editor engine (built from a pinned upstream release plus a Clipline patch)
 
-FilmCraft 0.9.0
+FilmCraft 0.21.1
   Project: https://github.com/storytold/filmcraft
   License: MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE in the upstream archive)
   Pinned archive and patch: vendor/filmcraft/pin.json,
@@ -24,11 +24,6 @@ FFmpeg
   Project: https://ffmpeg.org/
   License: https://ffmpeg.org/legal.html
   Windows build source used by this app: https://www.gyan.dev/ffmpeg/builds/
-
-yt-dlp
-  Project: https://github.com/yt-dlp/yt-dlp
-  License: https://github.com/yt-dlp/yt-dlp#license
-  Download source: https://github.com/yt-dlp/yt-dlp/releases/latest
 
 ## Captioning & speaker separation (downloaded on demand)
 

@@ -13,11 +13,19 @@ from native.core.project_store import NativeSnapshot, ProjectStore
 from native.services.workspace_library import WorkspaceLibrary
 from native.services import native_moment
 from native.services.native_moment import QualifiedCreatorKitHelper, NativeMomentCreationError
-from native.services.filmcraft_session import NativeSession, QualifiedEditor, SessionError, SessionUnavailable, _project_identity, digest
+from native.services.filmcraft_session import READINESS_SECONDS, NativeSession, QualifiedEditor, SessionError, SessionUnavailable, _project_identity, digest
 from native.services.filmcraft_bridge import OutcomeUnknown, EditorUnavailable
 from native.services.native_checkpoint import WorkingCopy, checkout, publish_checkpoint
 from native.services.caption_audio import _source_read_guard
-from native.services.managed_exit import Lifecycle, read_exit, sha, validate_status
+from native.services.managed_exit import (
+    Lifecycle, finished_but_running, left_no_receipt, read_exit, release_abandoned, sha, validate_status)
+
+
+CRASHED = ('The editor stopped unexpectedly. Open the Moment again to go on from your last save. '
+           'Changes after that save are lost.')
+RECOVERED = ('The editor stopped before its last save reached the library. Clipline opened that save. '
+             'Check it, then choose Save checkpoint to keep it.')
+STOPPED = 'The editor was stopped. Open the Moment again to go on from your last save.'
 
 
 class AdmissionError(ValueError):
@@ -103,8 +111,8 @@ class WorkspaceEditorController:
     """
 
     def __init__(self, workspace, *, helper, editor, python,
-                 creation_timeout_seconds=120, readiness_seconds=30, managed_exit=False,
-                 close_wait_seconds=10, caption_runtime=None, export_runtime=None):
+                 creation_timeout_seconds=120, readiness_seconds=READINESS_SECONDS, managed_exit=False,
+                 close_wait_seconds=30, caption_runtime=None, export_runtime=None):
         require(type(workspace) is WorkspaceLibrary, 'Use the canonical WorkspaceLibrary owner')
         require(type(helper) is QualifiedCreatorKitHelper and type(editor) is QualifiedEditor,
                 'Explicit qualified helper and editor configuration are required')
@@ -118,6 +126,7 @@ class WorkspaceEditorController:
         self._lifecycle = None
         self._quit_attempted = False
         self._close_request = None
+        self._opening = False
         self._publication_attempted = False
         self._checkpoint_digest = None
         self.creation_timeout_seconds, self.readiness_seconds = creation_timeout_seconds, readiness_seconds
@@ -176,6 +185,39 @@ class WorkspaceEditorController:
                     and self._blocked_reason is not None and not self._publication_attempted and not self._busy)
             return self._view
 
+    def editor_ended(self):
+        """Whether the open editor's process ended on its own. Reads no files, so the window can ask often."""
+        session = self._session
+        return (self.managed_exit and session is not None and self._view.state == 'open'
+                and session.process.poll() is not None)
+
+    @staticmethod
+    def _ended(owner, *, wait_seconds=0):
+        """The proof that every process of this editor ended, or None."""
+        receipt = getattr(owner, 'stop_receipt', None)
+        deadline = time.monotonic() + wait_seconds
+        while not (known_stop(receipt, 'session') and receipt.get('parent_reaped') is True):
+            try:
+                receipt = owner.observe_exit()
+            except Exception:
+                return None
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        return receipt if known_stop(receipt, 'session') and receipt.get('parent_reaped') is True else None
+
+    def _forget_ended(self, receipt, state, message, *, error=None):
+        """Let go of an editor that ended without closing. Its barrier decides what the next opening starts from."""
+        self._guards.close()
+        self._guards = ExitStack()
+        self._session = self._retained_owner = self._retained_kind = None
+        self._blocked_reason = None
+        self._quit_attempted = False
+        if self._captions is not None:
+            self._captions._native_uncertain = False
+        self._view = replace(self._view, owner=None)
+        self._view_update(state, message, error=error, receipt=receipt)
+
     def _run(self, operation, *, export_cleanup=False):
         if threading.current_thread() is threading.main_thread():
             return replace(self.status(), state='blocked', message='Editor operations require a background owner.',
@@ -208,6 +250,18 @@ class WorkspaceEditorController:
             if self._session is None and owner is not None:
                 self._retained_owner, self._retained_kind = owner, 'session'
             actual = self._session or self._retained_owner
+            lost_contact = isinstance(error, (SessionUnavailable, OutcomeUnknown, EditorUnavailable))
+            ended = None
+            if actual is not None and not self._publication_attempted:
+                # A crashed editor's connection ends shortly before its processes do.
+                ended = self._ended(actual, wait_seconds=2 if lost_contact else 0)
+            if ended is not None and left_no_receipt(actual):
+                if self._opening:
+                    self._forget_ended(ended, 'failed', f"The editor did not open: {str(error).rstrip('.')}. Open the Moment again. "
+                                       'If this repeats, restart Clipline.', error=error)
+                else:
+                    self._forget_ended(ended, 'closed', CRASHED, error=error)
+                return
             if actual is not None:
                 actual.companion_asset_guards = self._guards
             self._blocked_reason = str(error)
@@ -325,7 +379,7 @@ class WorkspaceEditorController:
             require(isinstance(units, list) and 1 <= len(units) <= 4096, 'Native linked unit inventory is invalid')
             for unit in units:
                 roles = unit.get('roles') if isinstance(unit, dict) else None
-                require(isinstance(roles, list) and 1 <= len(roles) <= 2, 'Native source role inventory is invalid')
+                require(isinstance(roles, list) and 1 <= len(roles) <= 3, 'Native source role inventory is invalid')
                 for role in roles:
                     require(isinstance(role, dict) and role.get('resolvedMediaPath') == self._facts.source.path
                             and same_json(role.get('storedMediaIdentity'), identity), 'Native resolved source differs')
@@ -342,6 +396,7 @@ class WorkspaceEditorController:
                 raise OperationRefused('The earlier document outcome requires explicit reconciliation')
             self._lifecycle = None
             self._quit_attempted = self._publication_attempted = False
+            self._opening = True
             self._close_request = self._checkpoint_digest = None
             require(isinstance(moment_id, str) and str(uuid.UUID(moment_id)) == moment_id,
                     'Select a canonical Moment UUID')
@@ -357,8 +412,7 @@ class WorkspaceEditorController:
             target = moments / moment_id
             require(not target.is_symlink() and not target.is_junction(), 'The selected moment store must not be redirected')
             self._store = ProjectStore(target)
-            require(not (self._store.directory / 'editor-lifecycle.json').exists(),
-                    'A prior native lifecycle requires reconciliation before opening this Moment')
+            newer = release_abandoned(self._store, self._validate_final_identity)
             snapshot = self._store.load()
             if snapshot is None:
                 created = native_moment.create_native_moment(self.workspace.database, moment_id, expected_revision,
@@ -372,12 +426,14 @@ class WorkspaceEditorController:
             working = checkout(self._store)
             require((working.base_generation, working.base_revision) == (snapshot.generation, snapshot.revision)
                     and digest(working.path) == snapshot.sha256, 'The committed snapshot changed during checkout')
+            if newer is not None:
+                working.path.write_bytes(newer)
             self._view = replace(self._view, working=working)
             options = {}
             if self.managed_exit:
                 nonce = str(uuid.uuid4())
                 lifecycle = Lifecycle(self._store, nonce)
-                lifecycle.reserve(snapshot, working, asdict(self._facts))
+                lifecycle.reserve(snapshot, working, asdict(self._facts), recovered=newer is not None)
                 self._lifecycle = lifecycle
                 options['managed_exit_nonce'] = nonce
             self._session = NativeSession.start(self._store, working, self.editor, python=self.python,
@@ -405,8 +461,12 @@ class WorkspaceEditorController:
                     raise SessionError(str(error), failed_session.directory, owner=failed_session,
                                        cleanup_error=str(cleanup)) from error
                 raise
+            self._opening = False
+            if newer is not None and self._lifecycle is not None:
+                self._lifecycle.update(recovered='opened')
             if self._captions is not None:self._captions.refresh_barrier()
-            self._view_update('open', 'Native editor opened for the selected Moment.', error=None)
+            self._view_update('open', 'Native editor opened for the selected Moment.' if newer is None else RECOVERED,
+                              error=None)
         return self._run(operation)
 
     def checkpoint(self):
@@ -432,7 +492,8 @@ class WorkspaceEditorController:
                 require(sha(content_hash), 'The qualified native content fingerprint is absent')
                 self._checkpoint_digest = content_hash
                 self._lifecycle.update(state='open', generation=snapshot.generation, revision=snapshot.revision,
-                                       checkpoint_content_sha256=content_hash)
+                                       checkpoint_content_sha256=content_hash,
+                                       checkpoint_working_sha256=digest(working.path))
             self._assert_facts()
         except Exception as error:
             self._blocked_reason = str(error)
@@ -468,7 +529,11 @@ class WorkspaceEditorController:
                 self._blocked_reason = self._blocked_reason or 'Emergency termination requires document reconciliation'
             if self._retained_owner is None:
                 raise OperationRefused('No retained owner requires cleanup')
+            owner = self._retained_owner
             receipt = self._cleanup_owner()
+            if self._lifecycle is not None and not self._publication_attempted and left_no_receipt(owner):
+                self._forget_ended(receipt, 'closed', STOPPED)
+                return
             self._view_update('reconciliation_required' if self._blocked_reason else 'closed',
                 'Owned process stopped. Document uncertainty remains.' if self._blocked_reason else 'Owned process stopped.',
                 receipt=receipt)
@@ -497,7 +562,7 @@ class WorkspaceEditorController:
                     'Final native source units are absent')
             for unit in units:
                 roles = unit.get('roles') if isinstance(unit, dict) else None
-                require(isinstance(roles, list) and 1 <= len(roles) <= 2, 'Final native source roles are invalid')
+                require(isinstance(roles, list) and 1 <= len(roles) <= 3, 'Final native source roles are invalid')
                 for role in roles:
                     require(isinstance(role, dict) and role.get('resolvedMediaPath') == self._facts.source.path
                             and same_json(role.get('storedMediaIdentity'), imported),
@@ -513,6 +578,9 @@ class WorkspaceEditorController:
         require(session is not None and self._retained_kind in (None, 'session'),
                 'The original native session owner is required')
         observed = session.observe_exit()
+        if self._quit_attempted and observed.get('parent_reaped') is False and finished_but_running(
+                session, self._validate_final_identity):
+            observed = session.stop()
         self._view = replace(self._view, stop_receipt=immutable(observed))
         if not known_stop(observed, 'session') or observed.get('parent_reaped') is not True:
             if (self._session is not None and not self._quit_attempted and self._blocked_reason is None
@@ -542,6 +610,9 @@ class WorkspaceEditorController:
                               owner=session, receipt=observed)
             return False
         require(not self._publication_attempted, 'The previous publication attempt requires explicit reconciliation')
+        if left_no_receipt(session):
+            self._forget_ended(observed, 'closed', CRASHED)
+            return True
         with read_exit(session) as (receipt, document):
             self._assert_facts(verify=True)
             require(receipt['initialIdentity'].get('projectPath') == str(session.path),
@@ -607,7 +678,8 @@ class WorkspaceEditorController:
             require(sha(self._checkpoint_digest), 'The qualified native checkpoint content fingerprint is absent')
             self._assert_facts()
             self._lifecycle.update(state='quit_pending', generation=snapshot.generation, revision=snapshot.revision,
-                                   checkpoint_content_sha256=self._checkpoint_digest)
+                                   checkpoint_content_sha256=self._checkpoint_digest,
+                                   checkpoint_working_sha256=digest(working.path))
             # Set before transport: an exception may follow native acceptance.
             self._quit_attempted = True
             self._close_request = close_id
@@ -657,6 +729,10 @@ class WorkspaceEditorController:
 
     def _caption_normal_admission(self, *, refresh_native=True):
         if self._captions is not None:
+            session = self._session or self._retained_owner
+            if (getattr(self._captions, '_native_uncertain', False) and session is not None
+                    and self._ended(session) is not None and left_no_receipt(session)):
+                self._captions._native_uncertain = False
             if refresh_native and not self._captions.unsettled:self._captions.refresh_barrier()
             if self._captions.unsettled:
                 raise OperationRefused('Settle the retained caption operation or use its exact Check editor before checkpoint or normal close')
@@ -681,3 +757,45 @@ class WorkspaceEditorController:
 
     def caption_source_monitor(self,context_token,action,*,word_id=None):
         return self._captions.source_monitor(context_token,action,word_id=word_id)
+
+    def add_facecam_punch(self, *, at_frame: int = 0, duration_frames: int = 30, peak_scale: float = 1.25):
+        """Insert an editable 3-keyframe eased reaction scale punch on the Portrait facecam clip."""
+        def operation():
+            if not self._document_is_open():
+                raise OperationRefused('Open a settled Moment edit before adding a facecam punch-in.')
+            self._assert_facts()
+            revision, links = self._inspect()
+            bridge = self._session.bridge
+            inventory = bridge.execute('clipline.validate', {
+                'expectedRevision': revision, 'expectedLinksRevisions': links,
+            })
+            owners = inventory.get('owners') or []
+            if len(owners) != 1:
+                raise OperationRefused('A single linked Moment owner is required.')
+            owner = owners[0]
+            portrait_seq = owner['sequences']['portrait']
+            # Find the portrait facecam clip from clipline.links.v1 metadata
+            meta = bridge.execute('metadata.get', {'item': owner['owner']})['metadata']
+            links_doc = json.loads(meta['clipline.links.v1'])
+            fc_clip = None
+            for unit in links_doc.get('units', []):
+                for role in unit.get('roles', []):
+                    if role.get('role') == 'facecam':
+                        fc_clip = role.get('portrait')
+                        break
+                if fc_clip is not None:
+                    break
+            if fc_clip is None:
+                raise OperationRefused('This Moment has no isolated portrait facecam layer.')
+            bridge.execute('clipline.addFacecamPunch', {
+                'expectedProjectPath': str(self._view.working.path),
+                'expectedRevision': revision,
+                'expectedLinksRevisions': links,
+                'sequence': portrait_seq,
+                'clip': fc_clip,
+                'atFrame': int(at_frame),
+                'durationFrames': int(duration_frames),
+                'peakScale': float(peak_scale),
+            })
+            self._view_update('open', f'Added {peak_scale:.2f}× facecam reaction punch-in at frame {at_frame}.', error=None)
+        return self._run(operation)

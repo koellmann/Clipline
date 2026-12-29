@@ -21,7 +21,14 @@ from dataclasses import dataclass, field
 from typing import Literal, Optional
 
 from native.services import twitch_auth
-from native.core.twitch_inbox import TwitchClip, TwitchClipPage, parse_timestamp
+from native.core.twitch_inbox import (
+    TwitchClip,
+    TwitchClipPage,
+    TwitchVod,
+    TwitchVodMarker,
+    TwitchVodPage,
+    parse_timestamp,
+)
 
 HELIX = "https://api.twitch.tv/helix"
 
@@ -39,6 +46,10 @@ class TwitchItem:
 
 class TwitchAuthError(RuntimeError):
     """Raised when the stored token is missing or rejected (401) — reconnect."""
+
+
+class VodUnavailable(RuntimeError):
+    """The VOD expired or was deleted; saved clips do not depend on it."""
 
 
 class ClipDownloadUnavailable(RuntimeError):
@@ -196,6 +207,79 @@ def list_vods(user_id: str, first: int = 20) -> list[TwitchItem]:
         )
         for v in data.get("data", [])
     ]
+
+
+def vods_page(user_id: str, first: int = 20, *, after: str | None = None) -> TwitchVodPage:
+    """Read one paginated Helix archive-VOD page for the selected channel."""
+    if not isinstance(user_id, str) or not user_id or len(user_id) > 512:
+        raise ValueError("A Twitch user ID is required")
+    if type(first) is not int or not 1 <= first <= 100:
+        raise ValueError("Twitch VOD page size must be between 1 and 100")
+    params = {"user_id": user_id, "type": "archive", "first": first}
+    if after is not None:
+        if not isinstance(after, str) or not after or len(after) > 2048:
+            raise ValueError("Invalid Twitch pagination cursor")
+        params["after"] = after
+    data = _get("videos", params)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid Twitch VODs response")
+    entries, pagination = data.get("data"), data.get("pagination", {})
+    if not isinstance(entries, list) or len(entries) > first or not isinstance(pagination, dict):
+        raise ValueError("Invalid Twitch VODs page")
+    cursor = pagination.get("cursor")
+    if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 2048):
+        raise ValueError("Invalid Twitch pagination cursor")
+    vods = tuple(TwitchVod.from_helix(v) for v in entries)
+    if any(v.user_id != user_id for v in vods):
+        raise ValueError("Twitch returned a VOD for another user")
+    return TwitchVodPage(vods, cursor or None)
+
+
+def vod_markers(video_id: str, *, max_pages: int = 10) -> tuple[TwitchVodMarker, ...]:
+    """Read stream markers for a VOD (requires user:read:broadcast scope)."""
+    if not isinstance(video_id, str) or not video_id.isdigit() or len(video_id) > 64:
+        raise ValueError("A numeric Twitch VOD ID is required")
+    markers: list[TwitchVodMarker] = []
+    seen_ids: set[str] = set()
+    cursor: str | None = None
+    for _ in range(max_pages):
+        params = {"video_id": video_id, "first": 100}
+        if cursor:
+            params["after"] = cursor
+        try:
+            data = _get("streams/markers", params)
+        except RuntimeError as exc:
+            # Twitch answers 401 when the token lacks user:read:broadcast, and 403 for another channel's VOD.
+            if isinstance(exc.__cause__, urllib.error.HTTPError) and exc.__cause__.code in (401, 403):
+                raise TwitchAuthError(
+                    "Clipline needs permission to read your stream markers. Disconnect Twitch, then connect again and allow it."
+                ) from None
+            if isinstance(exc.__cause__, urllib.error.HTTPError) and exc.__cause__.code == 404:
+                raise VodUnavailable(
+                    "This VOD is no longer on Twitch. Clips and Moments you already saved are not affected."
+                ) from None
+            raise
+        if not isinstance(data, dict):
+            raise ValueError("Invalid Twitch VOD markers response")
+        for user_block in data.get("data", []):
+            if not isinstance(user_block, dict):
+                continue
+            for video_block in user_block.get("videos", []):
+                if not isinstance(video_block, dict):
+                    continue
+                if str(video_block.get("video_id", "")) != video_id:
+                    continue
+                for raw_marker in video_block.get("markers", []):
+                    marker = TwitchVodMarker.from_helix(raw_marker, video_id=video_id)
+                    if marker.id not in seen_ids:
+                        seen_ids.add(marker.id)
+                        markers.append(marker)
+        pagination = data.get("pagination", {})
+        cursor = pagination.get("cursor") if isinstance(pagination, dict) else None
+        if not cursor:
+            break
+    markers.sort(key=lambda m: (m.position_us, m.id))
+    return tuple(markers)
 
 
 def clips_page(broadcaster_id: str, first: int = 100, *, after: str | None = None,
