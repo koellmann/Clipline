@@ -212,7 +212,7 @@ class StartScreen(QWidget):
             show = [Card(self.pictures, {'title': 'Looking for your last stream…'}, click=False), start]
         else:
             show = [self._label(self.streams_problem or 'Twitch has no saved streams for your channel.', color=theme.INK_MUTED),
-                    self._button('Look for my last stream again', self._find_streams, primary=True)]
+                    self._button('Look for my last stream', self._find_streams, primary=True)]
         others = [self._quiet('Choose a video file…', self._choose_file)]
         if self.streams and len(self.streams) > 1:
             others.insert(0, self._quiet('Pick another stream', self.pick))
