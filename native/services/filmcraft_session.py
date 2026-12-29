@@ -1,8 +1,9 @@
 """Own one local Filmcraft process; synchronous background caller required.
 
-The unauthenticated native socket remains a local trust boundary. The listener
-PID is checked against the owned Windows Job Object before and after readiness.
-That does not remove the check/connect race or authenticate later bridge calls.
+Every control request carries a random token that only the owned editor process
+receives, through its environment. The listener PID is also checked against the
+owned Windows Job Object before and after readiness. A process that wins the
+check/connect race can still read one token; the token is never written to disk.
 No timeline, save retry, process adoption, or crash reconciliation lives here.
 """
 from __future__ import annotations
@@ -10,13 +11,19 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 import ctypes as c
 from ctypes import wintypes as w
-import hashlib, json, math, os
+import hashlib, json, math, os, secrets
 from pathlib import Path
 import socket, subprocess, sys, time, uuid
 from native.services.filmcraft_bridge import FilmcraftBridge, EditorUnavailable, OutcomeUnknown
 from native.services.native_checkpoint import WorkingCopy, MAX_DOCUMENT
 from native.services.caption_worker.process_tree import ProcessTree
 from native.services.caption_audio import _source_read_guard
+from native.services.export_recipes import software_video
+
+# The editor's own graphics test takes up to 28 s for each mode before it tries the next one.
+READINESS_SECONDS = 60
+# An editor that draws without a graphics card answers only between slow frames.
+READINESS_CALL_SECONDS = 5
 
 class SessionError(RuntimeError):
     def __init__(self, reason, directory=None, *, owner=None, cleanup_error=None):
@@ -42,7 +49,8 @@ class QualifiedEditor:
             raise ValueError("A bounded qualified editor version is required")
         if digest(self.path)!=self.sha256:raise ValueError("The qualified editor executable changed")
     def command(self, port, data, working):
-        return [str(self.path),"--control",str(port),"--data-dir",str(data),"--no-recover",str(working)]
+        graphics=["--graphics","software"] if software_video() else []
+        return [str(self.path),"--control",str(port),"--data-dir",str(data),*graphics,"--no-recover",str(working)]
 
 def digest(path):
     h=hashlib.sha256()
@@ -106,7 +114,7 @@ def _project_identity(value):
 
 class SessionBridge(FilmcraftBridge):
     def __init__(self, owner):
-        super().__init__(owner.port, timeout=10)
+        super().__init__(owner.port, token=owner._control_token, timeout=10)
         self.owner=owner
     def call(self, method, params=None):
         self.owner._assert_usable()
@@ -114,7 +122,7 @@ class SessionBridge(FilmcraftBridge):
 
 class NativeSession:
     @classmethod
-    def start(cls, store, working, editor, *, python, runs, cancel=None, readiness_seconds=30,
+    def start(cls, store, working, editor, *, python, runs, cancel=None, readiness_seconds=READINESS_SECONDS,
               managed_exit_nonce=None):
         if os.name!="nt":raise ValueError("Native session process ownership is qualified on Windows only")
         if type(working) is not WorkingCopy:raise ValueError("An explicit WorkingCopy is required")
@@ -138,6 +146,7 @@ class NativeSession:
         if current is None or current.engine!="filmcraft" or current.generation!=working.base_generation or current.revision!=working.base_revision:
             raise ValueError("The working copy publication base changed")
         self=cls();self.working=working;self.editor=editor;self.path=path;self.process=None;self.tree=None;self._bridge=None
+        self._control_token=secrets.token_hex(32)
         self._stopped=False;self._stop_final=False;self._files=[];self._lock=None;self.child_pid=None
         self._input_guards=ExitStack()
         self._empty_scope_proof=None;self._scope_released=False;self._scope_release_error=None
@@ -179,7 +188,7 @@ class NativeSession:
                     "argv":argv,"child_receipt":str(self.directory/"child.json"),
                     "managed_exit": {"nonce": managed_exit_nonce,
                         "manifest_sha256": self.managed_exit["manifest_sha256"]} if self.managed_exit else None,
-                    "control_authentication":"none","port_binding_race":"unresolved"})
+                    "control_authentication":"session-token","port_binding_race":"unresolved"})
                 self._guard_input(self.directory/"intent.json")
                 if (self.directory/"intent.json").read_bytes()!=intent:
                     raise SessionError("Native launch intent changed before admission")
@@ -187,6 +196,7 @@ class NativeSession:
                 err=(self.directory/"stderr.log").open("xb");self._files.append(err)
                 env=os.environ.copy()
                 for key in ("FILMCRAFT_CONTROL_PORT","FILMCRAFT_DATA_DIR"):env.pop(key,None)
+                env["FILMCRAFT_CONTROL_TOKEN"]=self._control_token
                 self.process=subprocess.Popen([str(python),"-I",str(gate),str(self.directory/"intent.json")],
                     stdin=subprocess.PIPE,stdout=out,stderr=err,env=env,creationflags=subprocess.CREATE_NO_WINDOW)
                 self.tree=ProcessTree(self.process)
@@ -200,28 +210,30 @@ class NativeSession:
                 remaining=deadline-time.monotonic()
                 if remaining<=0:raise SessionError("Native editor readiness deadline expired")
                 child_file=self.directory/"child.json"
-                if child_file.exists():
-                    child=json.loads(child_file.read_text(encoding="utf8"));self.child_pid=child["pid"]
+                try:child_text=child_file.read_text(encoding="utf8")
+                except (FileNotFoundError,PermissionError):child_text=None  # A virus scanner can hold the new file briefly.
+                if child_text is not None:
+                    child=json.loads(child_text);self.child_pid=child["pid"]
                     pids=listener_pids(self.port)
                     if pids and (pids!={self.child_pid} or not in_job(self.tree,self.child_pid)):
                         raise SessionError("The native control port belongs to another process")
                     if pids:
-                        bridge=FilmcraftBridge(self.port,timeout=min(remaining,.5))
+                        bridge=FilmcraftBridge(self.port,token=self._control_token,timeout=min(remaining,READINESS_CALL_SECONDS))
                         try:
                             ui=bridge.call("ui.inspect")
                             if not isinstance(ui,dict) or not isinstance(ui.get("window"),list) or not isinstance(ui.get("ui"),dict):
                                 raise SessionError("The control peer is not a native editor UI")
                             remaining=deadline-time.monotonic()
                             if remaining<=0:raise SessionError("Native editor readiness deadline expired")
-                            bridge=FilmcraftBridge(self.port,timeout=min(remaining,.5))
+                            bridge=FilmcraftBridge(self.port,token=self._control_token,timeout=min(remaining,READINESS_CALL_SECONDS))
                             project_before=_project_identity(bridge.execute("project.inspect"))
                             remaining=deadline-time.monotonic()
                             if remaining<=0:raise SessionError("Native editor readiness deadline expired")
-                            bridge=FilmcraftBridge(self.port,timeout=min(remaining,.5))
+                            bridge=FilmcraftBridge(self.port,token=self._control_token,timeout=min(remaining,READINESS_CALL_SECONDS))
                             validation=bridge.execute("clipline.validate",{"expectedRevision":project_before["revision"]})
                             remaining=deadline-time.monotonic()
                             if remaining<=0:raise SessionError("Native editor readiness deadline expired")
-                            bridge=FilmcraftBridge(self.port,timeout=min(remaining,.5))
+                            bridge=FilmcraftBridge(self.port,token=self._control_token,timeout=min(remaining,READINESS_CALL_SECONDS))
                             project_after=_project_identity(bridge.execute("project.inspect"))
                             write_once(self.directory/("readiness-identity-"+str(uuid.uuid4())+".json"),{
                                 "project_before":project_before,"project_after":project_after,
@@ -243,8 +255,8 @@ class NativeSession:
                             if digest(path)!=self.initial_hash:raise SessionError("The working file changed during startup; retained for reconciliation")
                             write_once(self.directory/"ready.json",{"schema":1,"pid":self.child_pid,"gate_pid":self.process.pid,
                                 "scope_id":self.tree.scope_id,"port":self.port,"project":project_after,"validation":validation,
-                                "ui":{"window":ui["window"]},"control_authentication":"none",
-                                "limitations":["listener check/connect race","no later-call authentication"]})
+                                "ui":{"window":ui["window"]},"control_authentication":"session-token",
+                                "limitations":["listener check/connect race"]})
                             self._bridge=SessionBridge(self)
                             return self
                 if cancel is not None:cancel.wait(min(.025,max(0,deadline-time.monotonic())))

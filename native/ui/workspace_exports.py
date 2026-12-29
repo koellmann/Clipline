@@ -1,7 +1,7 @@
 """Dual-file export controls on the existing companion action and job owner."""
 import threading
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDialog,QFileDialog,QHBoxLayout,QLabel,QLineEdit,
+from PySide6.QtWidgets import (QCheckBox,QDialog,QFileDialog,QHBoxLayout,QLabel,QLineEdit,
     QPlainTextEdit,QProgressBar,QPushButton,QVBoxLayout)
 
 
@@ -18,6 +18,13 @@ class ExportDialog(QDialog):
         row=QHBoxLayout();self.folder=QLineEdit();self.folder.setAccessibleName('Export output folder')
         row.addWidget(self.folder);self.browse=QPushButton('Choose folder…');row.addWidget(self.browse);body.addLayout(row)
         self.browse.clicked.connect(self._choose)
+        formats=QHBoxLayout()
+        self.portrait_box=QCheckBox('Portrait (9:16)');self.portrait_box.setChecked(True)
+        self.landscape_box=QCheckBox('Landscape (16:9)');self.landscape_box.setChecked(True)
+        self.portrait_box.toggled.connect(self.controls);self.landscape_box.toggled.connect(self.controls)
+        formats.addWidget(QLabel('Formats:'));formats.addWidget(self.portrait_box);formats.addWidget(self.landscape_box);formats.addStretch()
+        body.addLayout(formats)
+        self.loudness_box=QCheckBox('Set the sound to the usual social media level (-14 LUFS)');self.loudness_box.setChecked(True);body.addWidget(self.loudness_box)
         self.status=QLabel('Choose an output folder.');self.status.setWordWrap(True);self.status.setTextFormat(Qt.TextFormat.PlainText);body.addWidget(self.status)
         self.progress=QProgressBar();self.progress.setRange(0,0);self.progress.hide();body.addWidget(self.progress)
         self.results=QPlainTextEdit();self.results.setReadOnly(True);self.results.setAccessibleName('Exported files and retained evidence');body.addWidget(self.results)
@@ -35,7 +42,10 @@ class ExportDialog(QDialog):
         b=self.binding;service=b.controller._exports
         available=getattr(b.window,'action_allowed',lambda owner:True)(b)
         current=b.controller.status()
-        self.start.setEnabled(available and not b.busy and current.can_checkpoint and not service.blocked)
+        selected = self.selected_compositions()
+        self.start.setEnabled(available and not b.busy and current.can_checkpoint and not service.blocked and bool(selected))
+        self.portrait_box.setEnabled(not b.busy);self.landscape_box.setEnabled(not b.busy)
+        self.loudness_box.setEnabled(not b.busy)
         self.browse.setEnabled(not b.busy);self.folder.setEnabled(not b.busy)
         self.stop.setVisible(service.unsettled);self.stop.setEnabled(available and not b.busy and service.unsettled)
         self.cancel.setVisible(b.busy and b.cancel_label=='Cancel export')
@@ -48,15 +58,22 @@ class ExportDialog(QDialog):
 
     def _cleanup(self):self._run(True)
 
+    def selected_compositions(self):
+        chosen=[]
+        if self.landscape_box.isChecked():chosen.append('landscape')
+        if self.portrait_box.isChecked():chosen.append('portrait')
+        return chosen
+
     def _run(self,cleanup):
         b=self.binding
         if b.busy or not b._claim():return
         b.busy=True;b.cancel=threading.Event();b.cancel_label='Cancel export'
         self.progress.show();self.status.setText('Stopping the retained export…' if cleanup else 'Saving the active edit…')
         self.results.clear();b._refresh();self.controls()
+        compositions = self.selected_compositions();loudness=self.loudness_box.isChecked()
         def operation(job):
             if cleanup:return b.controller._exports.cleanup()
-            return b.controller._exports.run(self.folder_value,cancel=b.cancel,progress=job.progress.emit)
+            return b.controller._exports.run(self.folder_value,cancel=b.cancel,progress=job.progress.emit,compositions=compositions,loudness=loudness)
         self.folder_value=self.folder.text().strip()
         b.runner.run(operation,on_progress=self._progress,on_finished=self._finish,on_error=self._error)
 

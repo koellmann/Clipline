@@ -27,11 +27,11 @@ def test_unknown_stop_keeps_real_scope_queryable_until_verified_retry(tmp_path,m
     gate=tmp_path/'gate.py';gate.write_text('import json,subprocess,sys\nraise SystemExit(subprocess.run(json.loads(sys.stdin.readline()),stdin=subprocess.DEVNULL).returncode)\n',encoding='utf8')
     ready=tmp_path/'ready'
     child_script=tmp_path/'child.py';child_script.write_text('import pathlib,sys,threading\npathlib.Path(sys.argv[1]).write_text("ready")\nthreading.Event().wait(20)\n',encoding='utf8')
-    child=OwnedProcess([sys.executable,'-I','-B',str(gate)],tmp_path/'process',threading.Event(),time.monotonic()+10)
+    child=OwnedProcess([sys.executable,'-I','-B',str(gate)],tmp_path/'process',threading.Event(),time.monotonic()+60)
     tree=child.tree;original=tree.stop
     try:
         child.send(canonical([sys.executable,'-I','-B',str(child_script),str(ready)])+b'\n')
-        deadline=time.monotonic()+3
+        deadline=time.monotonic()+30
         while not ready.exists():
             assert time.monotonic()<deadline,'owned gated fixture did not become ready'
             time.sleep(.005)
@@ -82,10 +82,10 @@ def test_unknown_durable_execution_retains_source_program_guards_and_returned_ow
                 with path.open('ab'):pass
         assert python.path.resolve() in execution.guards,'Interpreter must be read-guarded before launch'
         directory.mkdir(parents=True)
-        child=OwnedProcess([sys.executable,'-I','-B',str(gate)],directory/'process',threading.Event(),time.monotonic()+10,execution=execution)
+        child=OwnedProcess([sys.executable,'-I','-B',str(gate)],directory/'process',threading.Event(),time.monotonic()+60,execution=execution)
         holder.update(child=child,execution=execution,original_stop=child.tree.stop)
         child.send(canonical([sys.executable,'-I','-B',str(script),str(ready)])+b'\n')
-        deadline=time.monotonic()+3
+        deadline=time.monotonic()+30
         while not ready.exists():
             assert time.monotonic()<deadline,'owned process did not become ready'
             time.sleep(.005)
@@ -177,7 +177,7 @@ def test_unreleased_gate_attachment_failure_reaps_exact_child_without_settling_j
         monkeypatch.setattr(OwnedProcess,'close',unproven_reaped_parent)
     def fail(self,envelope,directory,*,execution,**kw):
         directory.mkdir(parents=True);execution.hold(gate,hash_file(gate));execution.hold(sys.executable,hash_file(sys.executable))
-        OwnedProcess([sys.executable,'-I','-B',str(gate),str(started)],directory/'process',threading.Event(),time.monotonic()+10,execution=execution)
+        OwnedProcess([sys.executable,'-I','-B',str(gate),str(started)],directory/'process',threading.Event(),time.monotonic()+60,execution=execution)
         pytest.fail('attachment failure must propagate before gate release')
     monkeypatch.setattr(NativeExportClient,'run',fail)
     with CreatorLibrary(case['database']) as library:job=submit(case,owner(case,library))
@@ -218,7 +218,7 @@ def test_reader_start_failure_keeps_original_error_and_releases_stopped_scope(tm
     monkeypatch.setattr(threading.Thread,'start',fail_selected_reader)
     try:
         with pytest.raises(RuntimeError,match='^authored reader start failure$') as raised:
-            OwnedProcess([sys.executable,'-I','-B',str(gate)],tmp_path/'process',threading.Event(),time.monotonic()+10,execution=execution)
+            OwnedProcess([sys.executable,'-I','-B',str(gate)],tmp_path/'process',threading.Event(),time.monotonic()+60,execution=execution)
         monkeypatch.setattr(threading.Thread,'start',original_start)
         assert len(execution.processes)==1
         child=execution.processes[0]

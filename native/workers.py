@@ -204,7 +204,7 @@ def ffmpeg_export(
         args.extend([
             "-c:v", "libx264",
             "-c:a", "aac",
-            "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+            "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
             "-pix_fmt", "yuv420p",
         ])
     args.append(str(output_path))
@@ -331,7 +331,7 @@ _YTDLP_PCT = re.compile(r"\[download\]\s+([\d.]+)%")
 
 
 def _build_ytdlp_args(
-    ytdlp: str, ffmpeg_dir: Optional[str], url: str, out_dir: Path
+    ytdlp: str, ffmpeg_location: Optional[str], url: str, out_dir: Path
 ) -> list:
     """Compose yt-dlp args for a single download into ``out_dir``.
 
@@ -352,8 +352,8 @@ def _build_ytdlp_args(
         "-P", str(out_dir),
         "-o", "%(title).80s-%(id)s.%(ext)s",
     ]
-    if ffmpeg_dir:
-        args += ["--ffmpeg-location", ffmpeg_dir]
+    if ffmpeg_location:
+        args += ["--ffmpeg-location", ffmpeg_location]
     args.append(url)
     return args
 
@@ -361,7 +361,7 @@ def _build_ytdlp_args(
 def ytdlp_download(
     job: WorkerJob,
     ytdlp: str,
-    ffmpeg_dir: Optional[str],
+    ffmpeg_location: Optional[str],
     url: str,
     dest_dir: Path,
 ) -> Path:
@@ -376,7 +376,7 @@ def ytdlp_download(
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     out_dir = Path(tempfile.mkdtemp(prefix="dl-", dir=str(dest_dir)))
-    args = _build_ytdlp_args(ytdlp, ffmpeg_dir, url, out_dir)
+    args = _build_ytdlp_args(ytdlp, ffmpeg_location, url, out_dir)
 
     job.progress.emit("Starting download…")
     proc = subprocess.Popen(

@@ -17,6 +17,10 @@ from native.services.caption_audio import _source_read_guard
 from native.services.export_recipes import SOFTWARE_RECIPE_ID,export_recipe
 
 MAX_WIRE=16*1024*1024
+MAX_RENDER_SECONDS=12*3600
+# Below this a clip holds only noise or silence, which more volume would not improve.
+SILENCE_LUFS=-50
+LOUDNESS_TOLERANCE=0.3
 class ExportRuntimeError(RuntimeError):pass
 class ExportCancelled(ExportRuntimeError):pass
 def finite_json(encoded):
@@ -233,9 +237,35 @@ class NativeExportClient:
         if not child.closed:raise ExportRuntimeError('Owned tool scope remains unknown; no further tool will launch')
         if code!=0:raise ExportRuntimeError('Probe/decode child failed')
         return directory/'stdout.log',directory/'stderr.log'
+    def _level(self,path,target,directory,tool):
+        """Bring one finished export to the target loudness. The picture is copied, not encoded again."""
+        def measure(filters,name):
+            _,log=tool(self.ffmpeg,['-hide_banner','-nostats','-nostdin','-i',str(path),'-map','0:a:0','-af',
+                ','.join([*filters,'ebur128=peak=true:framelog=quiet']),'-f','null','-'],directory/name)
+            return ebur128_summary(log.read_text(encoding='utf8',errors='replace'))
+        def chain(gain):
+            return [f'volume={gain:.2f}dB','aresample=192000',
+                f"alimiter=limit={target['true_peak_db']}dB:level=false:latency=true:attack=5:release=50",'aresample=48000']
+        source,source_peak=measure([],path.stem+'-loudness')
+        if source is None or source<SILENCE_LUFS:
+            return {**target,'applied':False,'source_lufs':source,'source_true_peak_db':source_peak}
+        gain=target['target_lufs']-source
+        for attempt in range(3):
+            # The limiter takes loudness from strong peaks, so the first gain can land short.
+            limited,_=measure(chain(gain),f'{path.stem}-loudness-{attempt}')
+            missing=target['target_lufs']-limited
+            if abs(missing)<=LOUDNESS_TOLERANCE:break
+            gain+=missing
+        levelled=path.with_name(path.stem+'.levelled.mp4')
+        tool(self.ffmpeg,['-v','error','-nostdin','-i',str(path),'-map','0:v:0','-map','0:a:0','-c:v','copy','-af',','.join(chain(gain)),
+            '-c:a','aac','-b:a','320k','-ar','48000','-ac','2','-movflags','+faststart',str(levelled)],directory/(path.stem+'-levelled'))
+        native_sha256=hash_file(path);os.replace(levelled,path)
+        result,peak=measure([],path.stem+'-loudness-result')
+        return {**target,'applied':True,'source_lufs':source,'source_true_peak_db':source_peak,'gain_db':round(gain,2),
+            'result_lufs':result,'result_true_peak_db':peak,'native_sha256':native_sha256}
     def run(self,envelope,directory,*,cancel,timeout,verify_native,execution):
         if os.name!='nt':raise ExportRuntimeError('Owned render runtime is qualified on Windows only')
-        if type(timeout) not in (int,float) or not math.isfinite(timeout) or not 0<timeout<=3600:raise ExportRuntimeError('A finite deadline within one hour is required')
+        if type(timeout) not in (int,float) or not math.isfinite(timeout) or not 0<timeout<=MAX_RENDER_SECONDS:raise ExportRuntimeError('A finite render deadline is required')
         self.admit(execution)
         directory=Path(directory);directory.mkdir(parents=True,exist_ok=False);deadline=time.monotonic()+timeout;child=None;native=None;fault=None;state='unknown';outputs=[]
         working=directory/'working.fcproj';snapshot=Path(envelope['snapshot']['path'])
@@ -250,7 +280,7 @@ class NativeExportClient:
         execution.hold(working,envelope['snapshot']['sha256'])
         try:
             self.helper.verify()
-            child=OwnedProcess([str(self.helper.path),str(working)],directory/'native',cancel,deadline,events=True,execution=execution)
+            child=OwnedProcess([str(self.helper.path),str(working),self.recipe_id],directory/'native',cancel,deadline,events=True,execution=execution)
             child.send(b'start\n');ready=child.event('ready')['observation'];verify_native(ready)
             inventory=[{'owner':o['owner'],'revision':o['linksRevision']} for o in ready['validation']['owners']]
             if inventory!=envelope['owners']:raise ExportRuntimeError('The immutable snapshot owner inventory differs from its queued intent')
@@ -280,6 +310,8 @@ class NativeExportClient:
                         or terminal.get('finished') is not True or terminal.get('offlineMedia')!=[]
                         or terminal.get('result',{}).get('error') is not None
                         or terminal.get('result',{}).get('frames')!=output['facts']['frames']):raise ExportRuntimeError('Native job terminal does not attest the captured output')
+                    tool=lambda program,args,folder:self._tool(program,args,folder,cancel,deadline,execution)
+                    levelled={'loudness':self._level(path,envelope['loudness'],directory,tool)} if envelope.get('loudness') else {}
                     before=hash_file(path)
                     probe_out,probe_err=self._tool(self.ffprobe,['-v','error','-count_frames','-show_streams','-show_format','-of','json',str(path)],directory/(mode+'-probe'),cancel,deadline,execution)
                     probe=finite_json(probe_out.read_text(encoding='utf8'));verify_probe(probe,output['facts'])
@@ -287,7 +319,7 @@ class NativeExportClient:
                     if probe_err.stat().st_size or decode_err.stat().st_size or hash_file(path)!=before:raise ExportRuntimeError('Export changed or failed full decode')
                     decode={'schema':'clipline.native-export.decode/1','artifact_sha256':before,'exit_code':0,'stderr_empty':True}
                     write_once(directory/(mode+'-decode.json'),decode)
-                    outputs.append({'composition':mode,'sequence_id':output['sequence'],'path':str(path),'sha256':before,'bytes':path.stat().st_size,'facts':output['facts'],'native_job':output['job'],'terminal':output['terminal'],
+                    outputs.append({**levelled,'composition':mode,'sequence_id':output['sequence'],'path':str(path),'sha256':before,'bytes':path.stat().st_size,'facts':output['facts'],'native_job':output['job'],'terminal':output['terminal'],
                         'probe':{'path':str(probe_out),'sha256':hash_file(probe_out)},'decode':{'path':str(directory/(mode+'-decode.json')),'sha256':hash_file(directory/(mode+'-decode.json'))}})
                 verify_native(capture);self.helper.verify()
                 if hash_file(working)!=envelope['snapshot']['sha256'] or hash_file(snapshot)!=envelope['snapshot']['sha256']:
@@ -308,6 +340,14 @@ class NativeExportClient:
         write_once(directory/'runtime.json',receipt)
         if state!='completed':write_once(directory/'QUARANTINE.json',{'state':state,'retained':True,'export_not_deliverable':True})
         return ExportOutcome(receipt,execution)
+
+def ebur128_summary(log):
+    """Integrated loudness and true peak from FFmpeg's ebur128 summary; None where it reports silence."""
+    summary=log.rpartition('Summary:')[2]
+    found=[re.search(pattern,summary) for pattern in (r'I:\s+(-?[\d.]+|-inf|nan) LUFS',r'Peak:\s+(-?[\d.]+|-inf|nan) dBFS')]
+    if None in found:raise ExportRuntimeError('The loudness measurement has no result')
+    loudness,peak=(None if match[1] in ('-inf','nan') else float(match[1]) for match in found)
+    return loudness,peak
 
 NATIVE_TICKS_PER_SECOND=254016000000
 MP4_MOVIE_TICK=Fraction(1,1000)

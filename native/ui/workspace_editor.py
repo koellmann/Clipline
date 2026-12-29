@@ -1,7 +1,7 @@
 """Bind one canonical native editor owner to the persistent library companion."""
 from collections import Counter
 import threading
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPushButton,
     QMessageBox, QVBoxLayout, QWidget,
@@ -68,7 +68,7 @@ class EditorCompanionBinding(QObject):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setAccessibleName('Native editor status')
         body.addWidget(self.status)
-        actions = QHBoxLayout()
+        self.actions = actions = QHBoxLayout()
         self.save = QPushButton('Save checkpoint')
         self.save.clicked.connect(lambda: self._run(self.controller.checkpoint, 'Saving the edit...'))
         actions.addWidget(self.save)
@@ -76,9 +76,14 @@ class EditorCompanionBinding(QObject):
         self.captions.clicked.connect(self._captions)
         self.captions.setVisible(getattr(controller,'_captions',None) is not None)
         actions.addWidget(self.captions)
+        self.facecam_punch = QPushButton('Facecam Punch-In')
+        self.facecam_punch.clicked.connect(self._facecam_punch)
+        self.facecam_punch.setVisible(callable(getattr(controller, 'add_facecam_punch', None)))
+        actions.addWidget(self.facecam_punch)
         self.export = QPushButton("Export both formats")
         self.export.clicked.connect(self._export)
         self.export.setVisible(getattr(controller,"_exports",None) is not None)
+        actions.addWidget(self.export)
         self.close_editor = QPushButton('Save and close')
         self.close_editor.clicked.connect(lambda: self._run(self._save_and_close, 'Saving and closing the edit...',
                                                           cancellable=True, cancel_label='Stop waiting'))
@@ -97,13 +102,16 @@ class EditorCompanionBinding(QObject):
         actions.addWidget(self.cancel_open)
         actions.addStretch()
         body.addLayout(actions)
-        body.addWidget(self.export)
         layout = getattr(window, 'content_layout', None)
         if layout is None:
             layout = window.centralWidget().layout()
         layout.insertWidget(2, self.panel)
         window.open_moment = self.open_moment
         window.installEventFilter(self)
+        self.watch = QTimer(window)
+        self.watch.setInterval(2000)
+        self.watch.timeout.connect(self._notice_ended_editor)
+        self.watch.start()
         self._refresh()
 
     def _claim(self):
@@ -114,6 +122,10 @@ class EditorCompanionBinding(QObject):
         if not ((outcome.requires_reconciliation or outcome.can_cleanup) and not outcome.app_close_allowed):
             getattr(self.window, 'release_action', lambda owner: None)(self)
 
+    def _notice_ended_editor(self):
+        if not self.busy and getattr(self.controller, 'editor_ended', lambda: False)():
+            self._run(self.controller.check_close, 'The editor ended. Checking the last save...')
+
     def _refresh(self):
         outcome = self._gate_changed()
         self.window._controls()
@@ -123,6 +135,8 @@ class EditorCompanionBinding(QObject):
         outcome = self.controller.status()
         available = getattr(self.window, 'action_allowed', lambda owner: True)(self)
         self.save.setEnabled(available and not self.busy and outcome.can_checkpoint)
+        self.facecam_punch.setEnabled(available and not self.busy and outcome.can_checkpoint
+                                      and callable(getattr(self.controller, 'add_facecam_punch', None)))
         self.export.setEnabled(available and not self.busy and outcome.can_checkpoint)
         if self.export_dialog is not None:self.export_dialog.controls()
         exporting=getattr(self.controller,'_exports',None)
@@ -242,6 +256,25 @@ class EditorCompanionBinding(QObject):
             from native.ui.workspace_exports import ExportDialog
             self.export_dialog=ExportDialog(self)
         self.export_dialog.controls();self.export_dialog.show();self.export_dialog.raise_()
+
+    def _facecam_punch(self):
+        from PySide6.QtWidgets import QInputDialog
+        if self.busy or not callable(getattr(self.controller, 'add_facecam_punch', None)):
+            return
+        frame, ok = QInputDialog.getInt(
+            self.window, 'Facecam Reaction Punch-In', 'Start frame on timeline (e.g. 60 = 1s at 60fps):', 0, 0, 1_000_000, 15
+        )
+        if not ok:
+            return
+        scale, ok = QInputDialog.getDouble(
+            self.window, 'Facecam Reaction Punch-In', 'Peak zoom multiplier (e.g. 1.25):', 1.25, 1.05, 2.50, 2
+        )
+        if not ok:
+            return
+        self._run(
+            lambda: self.controller.add_facecam_punch(at_frame=frame, duration_frames=30, peak_scale=scale),
+            'Adding facecam reaction punch-in…',
+        )
 
     def _captions(self):
         current=self.controller.status()

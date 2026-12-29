@@ -5,7 +5,7 @@ from pathlib import Path
 import threading
 
 from native.services.native_export_client import NativeExportClient, QualifiedProgram, qualified_runtime_libraries
-from native.services.export_recipes import SOFTWARE_RECIPE_ID, export_recipe
+from native.services.export_recipes import SOFTWARE_RECIPE_ID, export_recipe, software_video
 
 
 MAX_MANIFEST_BYTES = 65536
@@ -111,6 +111,8 @@ def load_export_runtime(path) -> ExportRuntime:
         raise ValueError('Unsupported export runtime configuration.')
     recipe_id = value.get('recipe_id', SOFTWARE_RECIPE_ID)
     export_recipe(recipe_id)
+    if software_video():
+        recipe_id = SOFTWARE_RECIPE_ID
     programs = {}
     versions = []
     for name in PROGRAM_NAMES:

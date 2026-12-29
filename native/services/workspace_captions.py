@@ -7,7 +7,10 @@ from copy import deepcopy
 import uuid
 
 from native.core.creator_library import CreatorLibrary
-from native.services.caption_audio import CaptionAudioPreparer
+from native.services.abandoned_claims import release_abandoned_claims
+from native.services.failure_messages import caption_failure
+from native.services.caption_audio import CaptionAudioPreparer, PreparationError
+from native.services.caption_provisioning import NO_CARD, PROCESSOR_TIME, nvidia_card_ready
 from native.services.caption_vocabulary import kit_vocabulary
 from native.services.caption_worker.client import CaptionClient
 from native.services.durable_captions import DurableCaptionRunner
@@ -106,7 +109,8 @@ class WorkspaceCaptions:
                     self._retained = actual
                 if self._adapter is not None and self._adapter.barrier.exists():
                     self._native_uncertain = True
-                result.append(self._outcome('blocked',str(error)))
+                message=caption_failure(error.code,self.directory) if isinstance(error,PreparationError) else str(error)
+                result.append(self._outcome('blocked',message))
         editor_result = self.editor._run(operation)
         if not result:
             return replace(self._view,state='blocked',message=editor_result.message,can_generate=False,can_accept=False)
@@ -239,16 +243,26 @@ class WorkspaceCaptions:
             if self._native_uncertain:
                 adapter=self._repair_adapter();attempt=adapter._unsettled()
                 return self._remember_repair(adapter.load(attempt['transcript_id'],attempt['revision']))
+            state=self._view.state if self._view.repair is not None else 'ready'
+            can_accept=self._view.proposal is not None and self._view.can_accept
+            if not self._card_ready():return self._outcome(state,NO_CARD,can_accept=can_accept)
             inspection=self.preparer.inspect_source(f.source.path,f.source.sha256,self.directory/'inspection',cancel=cancel)
             streams=inspection['streams']
             require(len(streams)==1,'This caption workflow needs one source audio stream. Select a compatible saved source.')
             stream=streams[0]
             # Integral microseconds on a 16kHz grid are multiples of 125us.
             start,end=self.preparer.cover_range(f.moment.source_in_us,f.moment.source_out_us,stream['duration_us'])
-            return self._outcome(self._view.state if self._view.repair is not None else 'ready','Review the source audio and tracks. Generation does not accept words.',
+            return self._outcome(state,'Review the source audio and tracks. Generation does not accept words.'
+                +('' if self._needs_card() else ' '+PROCESSOR_TIME),
                 streams=tuple(copy(streams)),analysis_range=(start,end),can_generate=not self._native_uncertain,
-                can_accept=self._view.proposal is not None and self._view.can_accept)
+                can_accept=can_accept)
         return self.dispatch(operation,observation=self._native_uncertain)
+
+    def _needs_card(self):
+        return 'cuda_runtime' in json.loads(Path(self.runtime.profile[0]).read_bytes())
+
+    def _card_ready(self):
+        return not self._needs_card() or nvidia_card_ready()
 
     def _track(self,group,track_id):
         return {'sequence':group['sequence'],'track':track_id,'rules':copy(self.runtime.projection['rules']),
@@ -281,6 +295,7 @@ class WorkspaceCaptions:
         def operation():
             e=self._admit(token);require(set(selection)=={'stream_index','channels','tracks'},'Explicit source audio and track selection required')
             require(self._view.analysis_range is not None,'Inspect the actual source audio before generation')
+            require(self._card_ready(),NO_CARD)
             self._select_tracks(selection['tracks'])
             streams=[s for s in self._view.streams if s['stream_index']==selection['stream_index']]
             require(len(streams)==1 and type(selection['stream_index']) is int and selection['channels']==streams[0]['channels'],
@@ -303,17 +318,22 @@ class WorkspaceCaptions:
             if prepared.owner is not None:self._retained=prepared.owner
             if prepared.state=='cancelled' and not self.preparer.has_unsettled:
                 return self._outcome('cancelled','Caption generation cancelled before submission. Reload captions when ready.')
-            require(prepared.state=='complete' and not self.preparer.has_unsettled,'Audio preparation did not complete: '+str(prepared.error_code))
+            require(prepared.state=='complete' and not self.preparer.has_unsettled,caption_failure(prepared.error_code,self.directory))
             if cancel is not None and cancel.is_set():return self._outcome('cancelled','Caption generation cancelled before submission. Reload captions when ready.')
             with CreatorLibrary(e.workspace.database) as library:
                 request=prepared.load_request();tid=library.captions.create({k:request[k] for k in ('source','audio','range')})
                 self.runner=DurableCaptionRunner(library,self.directory/'artifacts',self.client)
+                release_abandoned_claims(library.connection,e.workspace.directory)
                 job=self.runner.submit(prepared,transcript_id=tid,idempotency_key=str(uuid.uuid4()))
-                actual=self.runner.run_next(job_id=job['id'],cancel=cancel)
+                actual=self.runner.run_next(job_id=job['id'],cancel=cancel,timeout=900)
                 require(actual is not None and actual['id']==job['id'],'The selected caption job was not run')
                 if actual['state']=='cancelled' and not self.runner.has_unsettled:
                     return self._outcome('cancelled','Caption generation cancelled. The earlier selected words remain unchanged.')
-                require(actual['state']=='completed','Caption job is '+actual['state']+'. Its retained claim needs explicit attention.' )
+                if actual['state']=='interrupted':
+                    raise ValueError(caption_failure('PROCESS_CLEANUP_FAILED',self.directory))
+                if actual['state']!='completed':
+                    result=self.runner._read('results',self.runner.jobs.settlement(job['id'])['result_ref'])
+                    raise ValueError(caption_failure(result['worker_error'] or (result['fault'] or {}).get('type'),self.directory))
                 refs=self.runner.import_completed(job['id'])
                 selector=MomentCaptionSelector(library,self.directory/'artifacts')
                 selected=selector.select(f.moment.id,expected_moment_revision=f.moment.revision,

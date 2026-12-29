@@ -161,27 +161,34 @@ def transcribe_with_hints(request, model, audio):
     return iterator, info, receipt
 
 
+def worker_threads(device):
+    # A card does the transcription, so its profiles leave the processor to the recording and the game.
+    return 2 if device == "cuda" else max(2, min(4, (os.cpu_count() or 4) // 2))
+
+
 def load(request, profile):
     deny_network()
+    device, compute_type = profile_mode(profile)
+    threads = worker_threads(device)
     os.environ.update(HF_HUB_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1",TRANSFORMERS_OFFLINE="1",DO_NOT_TRACK="1",
         HF_HOME=profile["hf_home"],TORCH_HOME=profile["torch_home"],NLTK_DATA=profile["nltk_data"],
-        OMP_NUM_THREADS="2",MKL_NUM_THREADS="2")
-    os.environ["PATH"]=str(Path(profile["ffmpeg"]).parent)+os.pathsep+os.environ.get("PATH","")
+        OMP_NUM_THREADS=str(threads),MKL_NUM_THREADS=str(threads))
     sys.path.insert(0,profile["packages"])
-    device, compute_type = profile_mode(profile)
     cuda_handles = configure_cuda(profile) if device == "cuda" else []
+    import numpy
     import torch
     import whisperx
     import faster_whisper
-    torch.set_num_threads(2)
+    torch.set_num_threads(threads)
     print("phase=decode_verified_pcm",file=sys.stderr,flush=True)
-    # The qualified path bypasses faster-whisper/PyAV file decoding entirely.
-    audio=whisperx.load_audio(request["audio"]["path"])
+    # WhisperX would start whichever "ffmpeg" is on PATH; the prepared WAV already holds the samples it needs.
+    with wave.open(request["audio"]["path"],"rb") as wav:
+        audio=numpy.frombuffer(wav.readframes(wav.getnframes()),"<i2").astype(numpy.float32)/32768.0
     if len(audio)!=request["audio"]["sample_count"]:
-        raise EvidenceError("AUDIO_MISMATCH","FFmpeg decoded a different sample count")
+        raise EvidenceError("AUDIO_MISMATCH","The prepared WAV holds a different sample count")
     decoded_pcm=(audio*32768.0).astype("<i2").tobytes()
     if hashlib.sha256(decoded_pcm).hexdigest()!=request["audio"]["pcm_sha256"]:
-        raise EvidenceError("AUDIO_MISMATCH","Actual FFmpeg samples do not match the verified PCM bytes")
+        raise EvidenceError("AUDIO_MISMATCH","The samples do not match the verified PCM bytes")
     zero=request["audio"]["sample_zero_source_us"]
     start=(request["range"]["start_us"]-zero)*16000//1_000_000
     end=(request["range"]["end_us"]-zero)*16000//1_000_000
@@ -192,7 +199,7 @@ def load(request, profile):
             raise EvidenceError("PROFILE_UNAVAILABLE", "Explicit CUDA float16 execution is unavailable; CPU fallback is forbidden")
     print("phase=asr_model_load",file=sys.stderr,flush=True)
     load_started = time.perf_counter()
-    model=faster_whisper.WhisperModel(profile["asr_model"],device=device,compute_type=compute_type,cpu_threads=2,local_files_only=True)
+    model=faster_whisper.WhisperModel(profile["asr_model"],device=device,compute_type=compute_type,cpu_threads=threads,local_files_only=True)
     actual_device = model.model.device
     actual_compute = model.model.compute_type
     validate_execution(profile, actual_device, actual_compute)
@@ -218,14 +225,14 @@ def load(request, profile):
         runtime["phase_seconds"]["alignment_cpu"] = time.perf_counter() - alignment_started
         return aligned
     runtime={"profile_id":profile["id"],"profile_sha256":request["profile_sha256"],"python":sys.version,
-        "versions":profile["observed_versions"],"assets":profile["assets"],"device":actual_device,"compute_type":compute_type,"threads":2,
+        "versions":profile["observed_versions"],"assets":profile["assets"],"device":actual_device,"compute_type":compute_type,"threads":threads,
         "actual_compute_type":actual_compute,
         "alignment_device":"cpu","asr_model_name":profile.get("asr_model_name","small"),
         "phase_seconds":{"asr_model_load":model_load_seconds,"asr_inference":asr_seconds},
         "cuda_runtime":profile.get("cuda_runtime",[]),
         "beam_size":5,"vad_filter":True,"word_timestamps":True,"condition_on_previous_text":False,
         "network_policy":"Python socket calls denied plus offline model settings; not an OS firewall",
-        "audio_decode":"WhisperX.load_audio: FFmpeg to NumPy, reused by ASR and alignment",
+        "audio_decode":"Prepared 16 kHz WAV to NumPy, reused by ASR and alignment",
         "sample_zero_source_us":request["range"]["start_us"],"speaker_identity":None}
     if hint_receipt is not None:
         runtime["asr_hints"] = hint_receipt

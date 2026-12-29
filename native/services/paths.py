@@ -22,6 +22,10 @@ else:
     INTERNAL_DIR = Path(__file__).resolve().parents[2]
     BASE_DIR = INTERNAL_DIR
 
+# The installed Creator package (onedir, with a shipped file list) never writes
+# inside its own folder: that folder must stay byte-identical to what was signed.
+PACKAGED = getattr(sys, "frozen", False) and (BASE_DIR / "package-manifest.json").is_file()
+
 TEMP_DIR = BASE_DIR / "temp"
 DOWNLOADS_DIR = TEMP_DIR / "downloads"
 PROCESSING_DIR = TEMP_DIR / "processing"
@@ -38,6 +42,13 @@ else:
 RUNTIME_BIN_DIR = RUNTIME_DIR / "bin"
 SETTINGS_FILE = APP_STATE_DIR / "settings.json"
 DEFAULT_OUTPUT_DIR = BASE_DIR / "output"
+if PACKAGED:
+    TEMP_DIR = APP_STATE_DIR / "temp"
+    DOWNLOADS_DIR = TEMP_DIR / "downloads"
+    PROCESSING_DIR = TEMP_DIR / "processing"
+    DEFAULT_OUTPUT_DIR = Path.home() / "Videos" / "Clipline"
+    # Tool discovery looks here first; the package ships FFmpeg, so PATH is never needed.
+    RUNTIME_BIN_DIR = BASE_DIR / "tools"
 CAPTION_ENV_DIR = APP_STATE_DIR / "captioning-env"
 
 

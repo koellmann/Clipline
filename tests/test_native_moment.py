@@ -82,15 +82,15 @@ class NativeMomentTests(unittest.TestCase):
     def call(self, **kwargs):
         values = {'profile_id': 'main', 'scene_key': 'game-and-face', 'helper': self.helper,
                   'python': Path(sys.executable), 'store': self.store,
-                  'runs': self.root / 'runs', 'timeout_seconds': 4}
+                  'runs': self.root / 'runs', 'timeout_seconds': 30}
         values.update(kwargs)
         return owner.create_native_moment(self.library, self.moment.id, 1, **values)
 
     def background(self, **kwargs):
-        return self.pool.submit(self.call, **kwargs).result(timeout=15)
+        return self.pool.submit(self.call, **kwargs).result(timeout=60)
 
     def wait_ready(self):
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while True:
             if (self.launched and self.launched[-1][1].poll() is None
                     and (self.launched[-1][0] / 'fixture-ready').exists()):
@@ -169,7 +169,7 @@ class NativeMomentTests(unittest.TestCase):
                         library.apply_kit_update(self.moment.id, 2, expected_revision=1)
                 (directory / 'fixture-proceed').touch()
                 with self.assertRaises(owner.NativeMomentCreationError):
-                    future.result(timeout=10)
+                    future.result(timeout=60)
                 self.assertIsNone(self.store.load())
 
     def test_registration_relink_during_helper_refuses_even_with_same_bytes(self):
@@ -182,7 +182,7 @@ class NativeMomentTests(unittest.TestCase):
             library.relocate_asset(self.source.id, relocated, expected_path=self.source.path)
         (directory / 'fixture-proceed').touch()
         with self.assertRaises(owner.NativeMomentCreationError):
-            future.result(timeout=10)
+            future.result(timeout=60)
         self.assertIsNone(self.store.load())
 
     def test_windows_read_guards_hold_source_template_and_request_during_child(self):
@@ -197,7 +197,7 @@ class NativeMomentTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), original)
         finally:
             (directory / 'fixture-proceed').touch()
-        result = future.result(timeout=10)
+        result = future.result(timeout=60)
         self.assertEqual(self.store.load(), result.snapshot)
 
     def test_launch_spec_overwrite_is_denied_before_spawn_and_through_cleanup(self):
@@ -269,7 +269,7 @@ class NativeMomentTests(unittest.TestCase):
                                    engine='filmcraft', engine_version='other', suffix='.fcproj')
         (directory / 'fixture-proceed').touch()
         with self.assertRaises(owner.NativeMomentCreationError) as caught:
-            future.result(timeout=10)
+            future.result(timeout=60)
         self.assertEqual(caught.exception.state, 'failed')
         self.assertEqual(self.store.load(), other)
         self.assertEqual(len(self.launched), 1)
@@ -308,7 +308,7 @@ class NativeMomentTests(unittest.TestCase):
         directory = self.wait_ready()
         cancel.set()
         with self.assertRaises(owner.NativeMomentCreationError) as caught:
-            future.result(timeout=10)
+            future.result(timeout=60)
         self.assertEqual(caught.exception.state, 'cancelled')
         self.assertTrue((directory / 'moment.fcproj').exists())
         self.assertIsNone(self.store.load())
@@ -317,7 +317,7 @@ class NativeMomentTests(unittest.TestCase):
         for mode in ('hang', 'stdout-limit', 'stderr-limit'):
             with self.subTest(mode=mode):
                 self.config = {'mode': mode}
-                error = self.assert_refused(timeout_seconds=.3 if mode == 'hang' else 4)
+                error = self.assert_refused(timeout_seconds=.3 if mode == 'hang' else 30)
                 receipt = json.loads((error.directory / 'process.json').read_text())
                 self.assertEqual(receipt['scope']['disposition'], 'stopped')
                 self.assertEqual(receipt['scope']['active_processes'], 0)

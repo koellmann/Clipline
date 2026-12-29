@@ -2,20 +2,23 @@
 
 Only the live qualified client can create a completed receipt. An interrupted
 execution keeps resource holds; no timeout lease, retry or persisted-receipt
-replay can settle it. Invoke on the existing background owner, not Qt's thread.
+replay can settle it. The one exception is abandoned_claims: once the claiming
+process itself has ended, its claim is failed, never completed or retried.
+Invoke on the existing background owner, not Qt's thread.
 """
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-import json,math,sqlite3,threading,uuid
+import ctypes,json,math,os,sqlite3,threading,uuid
 from native.core.project_store import NativeSnapshot
 from native.core.durable_jobs import DurableJobs,StaleTransition,VerificationRequired
 from native.services.caption_worker.evidence import canonical,digest,hash_file
 from native.services.caption_worker.client import write_once
-from native.services.native_export_client import NativeExportClient,ExportExecution,ExportOutcome,verify_probe
-from native.services.export_recipes import export_recipe
+from native.services.native_export_client import MAX_RENDER_SECONDS,NativeExportClient,ExportExecution,ExportOutcome,verify_probe
+from native.services.export_recipes import LOUDNESS,export_recipe
 
 RECIPE=export_recipe()
+RENDER_SECONDS_PER_SECOND=60
 class ExportJobError(ValueError):pass
 
 class ExportOwnershipError(ExportJobError):
@@ -29,6 +32,32 @@ class ExportJobOutcome:
     """Keep this outcome/live execution until cleanup confirms it is closed."""
     job:dict
     execution:ExportExecution|None
+
+def process_identity(pid=None):
+    """PID plus kernel creation time, so a reused PID is another identity."""
+    from ctypes import wintypes as w
+    k=ctypes.WinDLL('kernel32',use_last_error=True)
+    k.OpenProcess.argtypes=[w.DWORD,w.BOOL,w.DWORD];k.OpenProcess.restype=w.HANDLE
+    k.GetProcessTimes.argtypes=[w.HANDLE]+[ctypes.POINTER(w.FILETIME)]*4;k.GetProcessTimes.restype=w.BOOL
+    k.GetExitCodeProcess.argtypes=[w.HANDLE,ctypes.POINTER(w.DWORD)];k.GetExitCodeProcess.restype=w.BOOL
+    k.CloseHandle.argtypes=[w.HANDLE];k.CloseHandle.restype=w.BOOL
+    pid=os.getpid() if pid is None else pid
+    handle=k.OpenProcess(0x1000,False,pid) # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        if ctypes.get_last_error()==87:return None # ERROR_INVALID_PARAMETER: no such process
+        raise ExportJobError('The owning process cannot be examined')
+    try:
+        times=[w.FILETIME() for _ in range(4)];code=w.DWORD()
+        if not k.GetProcessTimes(handle,*map(ctypes.byref,times)) or not k.GetExitCodeProcess(handle,ctypes.byref(code)):
+            raise ExportJobError('The owning process cannot be examined')
+        if code.value!=259:return None # not STILL_ACTIVE
+        return {'pid':pid,'created':times[0].dwHighDateTime<<32|times[0].dwLowDateTime}
+    finally:k.CloseHandle(handle)
+def process_gone(identity):
+    """True only when that exact process no longer runs."""
+    if not isinstance(identity,dict) or set(identity)!={'pid','created'}:raise ExportJobError('Exact owner process identity required')
+    integer(identity['pid'],1);integer(identity['created'],1)
+    return process_identity(identity['pid'])!=identity
 
 def identifier(value):
     if not isinstance(value,str) or str(uuid.UUID(value))!=value:raise ExportJobError('Canonical UUID required')
@@ -76,7 +105,7 @@ class DurableNativeExports:
         value=json.loads(encoded)
         if digest(value)!=reference['sha256']:raise ExportJobError('Durable artifact changed')
         return value
-    def submit(self,snapshot,*,project_id,kit_pin,accepted_pin,owners,compositions,idempotency_key):
+    def submit(self,snapshot,*,project_id,kit_pin,accepted_pin,owners,compositions,idempotency_key,loudness=False):
         if type(snapshot) is not NativeSnapshot or snapshot.engine!='filmcraft' or snapshot.path.suffix!='.fcproj':raise ExportJobError('A real immutable Filmcraft ProjectStore snapshot is required')
         identifier(project_id);identifier(idempotency_key);identifier(snapshot.generation)
         if snapshot.path.stem!=snapshot.generation or hash_file(snapshot.path)!=snapshot.sha256:raise ExportJobError('Snapshot file identity changed')
@@ -92,13 +121,15 @@ class DurableNativeExports:
             'source_asset_id':moment.source_asset_id,'assets':[{'asset_id':a.id,'sha256':a.sha256,'path':a.path} for a in sorted(pins.values(),key=lambda a:a.id)],
             'owners':owners,'compositions':compositions,'recipe_sha256':digest(self.recipe),
             'engine':self.client.engine_identity()}
+        if loudness:envelope['loudness']=LOUDNESS
         envelope=json.loads(canonical(envelope));intent=self._bind(envelope)
         reference=self._write('requests',str(uuid.uuid5(uuid.UUID(idempotency_key),'native-export-request')),envelope)
         return self.jobs.submit('render',{**intent,'request_ref':reference},idempotency_key=idempotency_key)
     def _bind(self,envelope,intent=None,*,live_paths=True):
-        if not isinstance(envelope,dict) or set(envelope)!={'schema','project_id','snapshot','kit','accepted_pin','source_asset_id','assets','owners','compositions','recipe_sha256','engine'}:
+        if not isinstance(envelope,dict) or set(envelope)-{'loudness'}!={'schema','project_id','snapshot','kit','accepted_pin','source_asset_id','assets','owners','compositions','recipe_sha256','engine'}:
             raise ExportJobError('Exact native execution envelope required')
         if type(envelope['schema']) is not int or envelope['schema']!=1 or envelope['recipe_sha256']!=digest(self.recipe):raise ExportJobError('Unsupported pinned export recipe')
+        if envelope.get('loudness',LOUDNESS)!=LOUDNESS:raise ExportJobError('Unsupported export loudness')
         selected_compositions(envelope['compositions']);owner_inventory(envelope['owners'])
         identifier(envelope['project_id']);snapshot=envelope['snapshot'];identifier(snapshot['generation']);sha(snapshot['sha256'])
         if set(snapshot)!={'path','project_id','generation','revision','sha256','engine','engine_version'}:raise ExportJobError('Exact immutable snapshot binding required')
@@ -148,7 +179,7 @@ class DurableNativeExports:
         if not units:raise ExportJobError('A nonempty linked moment source inventory is required')
         for unit in units:
             for role in unit['roles']:
-                if (role['role'] not in ('gameplay','facecam') or role['resolvedMediaPath'] is None
+                if (role['role'] not in ('gameplay','facecam','backdrop') or role['resolvedMediaPath'] is None
                     or Path(role['resolvedMediaPath']).resolve(strict=True)!=Path(source['path']).resolve(strict=True)):
                     raise ExportJobError('Native linked source role differs from the queued canonical source')
         descriptor=self.library.kit(envelope['kit']['kit_id'],envelope['kit']['version'])
@@ -181,9 +212,9 @@ class DurableNativeExports:
                     if row[1] or row[0]=='interrupted':cancel.set()
                     done.wait(.05)
         except Exception as exc:faults.append(str(exc)[:500]);cancel.set()
-    def run_next(self,*,cancel=None,timeout=900,job_id=None):
+    def run_next(self,*,cancel=None,timeout=None,job_id=None):
         if threading.current_thread() is threading.main_thread():raise ExportJobError('Run native export persistence/hash work on the background owner')
-        if type(timeout) not in (int,float) or not math.isfinite(timeout) or not 0<timeout<=3600:raise ExportJobError('Finite export deadline within one hour required before admission')
+        if timeout is not None and (type(timeout) not in (int,float) or not math.isfinite(timeout) or not 0<timeout<=MAX_RENDER_SECONDS):raise ExportJobError('Finite export deadline required before admission')
         if job_id is not None:identifier(job_id)
         if not self._busy.acquire(False):raise ExportJobError('This render owner is busy')
         try:return self._run(cancel or threading.Event(),timeout,job_id)
@@ -194,6 +225,8 @@ class DurableNativeExports:
         finally:self._busy.release()
     def _run(self,cancel,timeout,job_id=None):
         if cancel.is_set():return None
+        # A later process can prove this owner ended only from its recorded identity.
+        self._write('owners',self.owner_id,process_identity())
         job=self.jobs.claim_next(owner_id=self.owner_id,kinds=['render'],job_id=job_id)
         if job is None:return None
         runtime=None;fault=None;launched=False;done=threading.Event();faults=[];watcher=None;execution=self.directory/'executions'/job['output_set_id'];scope_owner=None;cleanup=None
@@ -206,6 +239,9 @@ class DurableNativeExports:
             for pin in envelope['assets']:
                 scope_owner.hold(pin['path'],pin['sha256'])
                 if self.library.verify_asset(pin['asset_id']).sha256!=pin['sha256']:raise ExportJobError('Pinned source/Kit content changed')
+            if timeout is None:
+                moment=self.library.moment(envelope['project_id'])
+                timeout=min(MAX_RENDER_SECONDS,900+RENDER_SECONDS_PER_SECOND*(moment.source_out_us-moment.source_in_us)/1_000_000)
             self.client.admit(scope_owner)
             launch=self._write('launches',job['claim_token'],{'job_id':job['id'],'claim_token':job['claim_token'],'intent_sha256':job['intent_sha256'],'output_set_id':job['output_set_id'],'request_ref':job['input']['request_ref'],'engine':envelope['engine']})
             job=self.jobs.record_launch_intent(job['id'],expected_revision=job['revision'],claim_token=job['claim_token'],launch_ref=launch)
@@ -251,7 +287,7 @@ class DurableNativeExports:
         if live is None:raise VerificationRequired('Only this live owned execution may settle render resources')
         attested=live['attestation'];owner=live['owner']
         if attested['evidence_ref']!=reference or owner is not None and not owner.closed:raise VerificationRequired('Live process and guard ownership is not settled')
-        summary=self._read('results',reference)
+        summary=live.get('summary') or self._read('results',reference)
         if summary['runtime_sha256'] is not None:
             path=self.directory/'executions'/job['output_set_id']/'runtime.json'
             if hash_file(path)!=summary['runtime_sha256']:raise VerificationRequired('Runtime proof changed before settlement')
@@ -305,6 +341,7 @@ class DurableNativeExports:
         for output in runtime['outputs']:
             media=owned(output['path'])
             if media!=root/'media'/(output['composition']+'.mp4') or hash_file(media)!=output['sha256']:raise ExportJobError('Completed exported media changed')
+            if ('loudness' in output)!=('loudness' in envelope):raise ExportJobError('Export loudness differs from its request')
             captured=next(o for o in capture['outputs'] if o['composition']==output['composition'])
             terminal=next(o for o in runtime['native']['outputs'] if o['composition']==output['composition'])
             if (output['facts']!=captured['facts'] or output['sequence_id']!=captured['sequence'] or output['facts']!=terminal['facts'] or output['sequence_id']!=terminal['sequence']

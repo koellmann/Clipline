@@ -1,8 +1,8 @@
 """Run admitted caption requests on the caller's background thread.
 
 Only the current live controller can attest its worker result. Restarted jobs
-retain their holds for explicit reconciliation; stored receipts cannot settle
-them automatically. This owner never accepts or projects machine words.
+retain their holds until abandoned_claims proves that their owning process ended;
+stored receipts cannot settle them. This owner never accepts or projects machine words.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from native.services.caption_audio import PreparedAudio
 from native.services.caption_vocabulary import verify_kit_vocabulary
 from native.services.caption_worker.backend import verify_source_audio
 from native.services.caption_worker.client import CaptionClient, write_once, failure_message
+from native.services.durable_native_exports import process_identity
 from native.services.caption_worker.evidence import canonical, digest, hash_file, validate_request, validate_hint_evidence
 
 
@@ -281,6 +282,7 @@ class DurableCaptionRunner:
 
     def _run_next(self,cancel,timeout,job_id=None):
         if cancel.is_set():return None
+        self._write("owners",self.owner_id,process_identity())
         job=self.jobs.claim_next(owner_id=self.owner_id,kinds=["caption"],job_id=job_id)
         if job is None:return None
         self._active_job = job

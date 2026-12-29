@@ -32,7 +32,8 @@ def test_export_dialog_uses_same_action_jobrunner_and_shows_both_paths(tmp_path)
     started,release=threading.Event(),threading.Event();threads=[]
     class Service:
         unsettled=False;blocked=False
-        def run(self,folder,*,cancel,progress):
+        def run(self,folder,*,cancel,progress,compositions,loudness):
+            assert compositions==['landscape','portrait'] and loudness is True
             threads.append(threading.current_thread());started.set();assert release.wait(5)
             progress('Copying both verified files…')
             paths=tuple(str(tmp_path/name) for name in ('landscape.mp4','portrait.mp4'))

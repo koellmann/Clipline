@@ -59,6 +59,8 @@ class CaptionDialog(QDialog):
         scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(self.repair)
         self.tabs.addTab(scroll,'Accepted words')
         self.repair_binding=TimingRepairBinding(self.repair,RepairProxy(self),host.runner,host_dispatch=self._repair_dispatch)
+        self._audition_sound=None
+        self.repair.audition_requested.connect(self._audition_word)
         monitor=QHBoxLayout()
         self.monitor_buttons=[]
         for text,action in [('Show in Source','show'),('Play source','play'),('Stop source','stop')]:
@@ -67,6 +69,26 @@ class CaptionDialog(QDialog):
         body.addLayout(monitor)
         for field in (self.repair.spelling,self.repair.start_time,self.repair.end_time):
             field.textChanged.connect(self.controls)
+
+    def _audition_word(self, _view, word):
+        facts = getattr(self.host.controller, '_facts', None)
+        if facts is None or word.start_us is None or word.end_us is None:
+            return
+        from PySide6.QtCore import QUrl
+        from PySide6.QtMultimedia import QSoundEffect
+        from native.services.caption_audition import extract_audition_wav
+        source_path = facts.source.path
+        def _play_wav(wav_path):
+            effect = QSoundEffect(self)
+            effect.setSource(QUrl.fromLocalFile(str(wav_path)))
+            effect.setVolume(1.0)
+            self._audition_sound = effect
+            effect.play()
+        self.host.runner.run(
+            lambda _job: extract_audition_wav(source_path, word.start_us, word.end_us),
+            on_finished=_play_wav,
+            on_error=lambda msg: self.status.setText(f'Audition unavailable: {msg}'),
+        )
 
     def _repair_dispatch(self,fn,*args,on_finished,on_error):
         def finished(result):

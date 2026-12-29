@@ -112,6 +112,7 @@ class CaptionRepairPanel(QWidget):
     reload_requested = Signal(str)
     structure_requested = Signal(object, str, object, object)
     matching_requested = Signal(object, str, str, object)
+    audition_requested = Signal(object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -186,6 +187,10 @@ class CaptionRepairPanel(QWidget):
         for button, action in ((self.split, 'split'), (self.merge, 'merge'), (self.delete, 'delete')):
             button.clicked.connect(lambda checked=False, operation=action: self._structure(operation))
             structural.addWidget(button)
+        self.audition = QPushButton('Play word')
+        self.audition.setToolTip('Play a short audio snippet around the selected word')
+        self.audition.clicked.connect(self._audition)
+        structural.addWidget(self.audition)
         structural.addStretch()
         layout.addLayout(structural)
         self.message = QLabel('The correction keeps the selected word’s source timing.')
@@ -251,6 +256,12 @@ class CaptionRepairPanel(QWidget):
     def has_draft(self):
         word = self.selected_word()
         return bool(word and self.spelling.text() != word.text)
+
+    def _audition(self):
+        word = self.selected_word()
+        if word is None or word.start_us is None or word.end_us is None:
+            return
+        self.audition_requested.emit(self.view, word)
 
     def _selected(self):
         word = self.selected_word()

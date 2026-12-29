@@ -42,7 +42,7 @@ _MAX_EXTENT = 0.70
 
 GAME_MODES = ("avoid_facecam", "full_frame")
 
-_LOUDNORM = "loudnorm=I=-16:TP=-1.5:LRA=11"
+_LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
 
 def _frac(value, default: float) -> float:

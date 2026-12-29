@@ -1,0 +1,38 @@
+
+## Bundled in the Clipline installer and portable package
+
+These files ship inside the install folder. Their licence texts are in the
+`licenses` folder next to Clipline.exe.
+
+FFmpeg {ffmpeg_version} (tools\clipline-ffmpeg.exe, tools\clipline-ffprobe.exe)
+  Static Windows build by Gyan Doshi, https://www.gyan.dev/ffmpeg/builds/
+  Only the file names differ (originally ffmpeg.exe and ffprobe.exe); the programs are unmodified.
+  License: GNU General Public License version 3 (built with --enable-gpl --enable-version3).
+  Clipline runs these as separate programs. Source for this exact build:
+  https://github.com/FFmpeg/FFmpeg at the commit named in licenses\ffmpeg\README.txt.
+
+FilmCraft 0.21.1 with Clipline changes (bin\filmcraft.exe, bin\clipline-creator-kit.exe,
+bin\clipline-export-snapshot.exe)
+  License: MIT OR Apache-2.0. Upstream archive and patch identity: code\vendor\filmcraft\pin.json.
+
+LLVM libunwind (bin\libunwind.dll), from the llvm-mingw toolchain
+  License: Apache License 2.0 with LLVM Exceptions.
+
+Microsoft DirectX Shader Compiler (bin\dxcompiler.dll, bin\dxil.dll)
+  License: University of Illinois/NCSA (LLVM) and MIT for the compiler; Microsoft terms for dxil.dll.
+
+Python {python_version} embeddable package (python\)
+  License: Python Software Foundation License Version 2. Unmodified python.org binaries.
+
+pip (python\pip\)
+  License: MIT. Used only to install the caption tools from files Clipline has already checked.
+
+yt-dlp {ytdlp_version} (python\yt-dlp\)
+  License: The Unlicense. Unmodified wheel from https://pypi.org/project/yt-dlp/. Used only to fetch the
+  part of a Twitch VOD that you choose.
+
+Microsoft Visual C++ runtime (msvcp140*.dll, vcruntime140*.dll)
+  Redistributed under the Microsoft Visual Studio redistributable terms.
+
+Clipline's own Python source for its worker processes is in the `code` folder, under
+Clipline's licence (LICENSE.txt, AGPL-3.0).

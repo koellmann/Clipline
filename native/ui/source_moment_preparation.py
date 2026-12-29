@@ -7,8 +7,24 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
-from native.services.source_moment_preparation import SourceMomentPreparation
+from native.services.source_moment_preparation import RangeRequired, SourceMomentPreparation
 from native.ui import theme
+
+
+def origin_text(source):
+    """One line that says where the saved source came from."""
+    if source.clip:
+        return f'Twitch clip: {source.clip.id}'
+    origin = source.slice_origin
+    if origin is None:
+        return 'Local shared video'
+    def clock(us):
+        hours, rest = divmod(us // 1_000_000, 3600)
+        return f'{hours:02d}:{rest // 60:02d}:{rest % 60:02d}'
+    span = f'{clock(origin["actual_start_us"])} to {clock(origin["actual_end_us"])}'
+    if origin['kind'] == 'twitch-vod':
+        return f'Twitch VOD: {origin["original"]["title"] or origin["original"]["id"]}, {span}'
+    return f'Recording: {Path(origin["original"]["path"]).name}, {span}'
 
 
 def label(text):
@@ -56,7 +72,7 @@ class MomentPreparationDialog(QDialog):
         layout.addWidget(heading)
         source = context.source
         video = source.facts['video']
-        origin = f'Twitch clip: {source.clip.id}' if source.clip else 'Local shared video'
+        origin = origin_text(source)
         self.source_label = label(f'{origin}\nSaved source: {Path(source.asset.path).name}\n'
             f'File duration bound: {source.duration_us / 1_000_000:.6f} seconds · {video["width"]} × {video["height"]}')
         self.source_label.setToolTip(source.asset.path)
@@ -292,6 +308,7 @@ class MomentPreparationBinding:
         self.service = SourceMomentPreparation(window.library, python=python)
         self.active = False
         self.dialog = None
+        self.slice_binding = None
         self.panel = QWidget(window)
         row = QHBoxLayout(self.panel)
         row.setContentsMargins(0,0,0,0)
@@ -315,6 +332,8 @@ class MomentPreparationBinding:
                                 and self.window.kind in ('clips','assets') and self.window.selected_entry() is not None)
         for button in (self.check,self.stop):
             button.setVisible(pending);button.setEnabled(pending and not self.active)
+        if self.slice_binding is not None:
+            self.slice_binding._gate_changed()
 
     def _settle(self,stop):
         if self.active or not self.service.has_unsettled:return
@@ -329,18 +348,34 @@ class MomentPreparationBinding:
 
     def _prepare(self):
         entry = self.window.selected_entry()
-        if self.active or self.service.has_unsettled or self.window.kind not in ('clips','assets') or entry is None or not self.window.acquire_action(self):
+        if self.window.kind in ('clips','assets') and entry is not None:
+            self._start(entry.id, self.window.kind == 'assets')
+
+    def prepare_asset(self, asset_id):
+        """Continue straight into Prepare Moment for a shared file that was just converted."""
+        self._start(asset_id, True)
+
+    def _start(self, source_id, local):
+        if self.active or self.service.has_unsettled or not self.window.acquire_action(self):
             return
         self.active = True
-        source_id, local = entry.id, self.window.kind == 'assets'
         self._gate_changed()
-        self.window.message.setText('Inspecting local video… H.264 MP4, up to 180 seconds and 2 GiB; optional mono/stereo AAC.' if local else 'Checking the selected saved source and its intake result…')
+        self.window.message.setText('Checking the selected file…' if local else 'Checking the selected saved source and its intake result…')
         try:
             self.window.runner.run(lambda job:self.service.inspect_local(source_id) if local else self.service.inspect(source_id),on_finished=self._show,on_error=self._failed)
         except Exception as exc:
             self._failed(str(exc))
 
     def _show(self, context):
+        if isinstance(context, RangeRequired):
+            # Not a Moment source as it is: let the creator pick the range to convert.
+            self.active = False
+            self.window.release_action(self)
+            self.window.message.setText('This file needs a range first. Pick the part you want and Clipline converts it.')
+            self._gate_changed()
+            if self.slice_binding is not None:
+                self.slice_binding.open(context.inspection)
+            return
         self.dialog = MomentPreparationDialog(context,self.service,self.window.runner,self.window)
         self.dialog.finished.connect(self._finished)
         self.dialog.open()

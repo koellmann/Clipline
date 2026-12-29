@@ -16,6 +16,9 @@ from typing import Optional
 
 from native.services.paths import RUNTIME_BIN_DIR
 
+# Game detectors take a program named ffmpeg.exe for a game, which changes the scene of a running stream.
+BUNDLED_NAMES = {'ffmpeg': 'clipline-ffmpeg.exe', 'ffprobe': 'clipline-ffprobe.exe'}
+
 
 def _is_explicit_tool_path(path: str, tool_name: str) -> bool:
     """True if ``path`` looks like a real filesystem location, not a bare name."""
@@ -31,11 +34,10 @@ def _is_explicit_tool_path(path: str, tool_name: str) -> bool:
 
 def find_tool(name: str) -> str:
     """Return a path (or bare name fallback) for the given CLI tool."""
-    runtime_candidate = RUNTIME_BIN_DIR / (
-        f"{name}.exe" if platform.system() == "Windows" else name
-    )
-    if runtime_candidate.exists():
-        return str(runtime_candidate)
+    plain = f"{name}.exe" if platform.system() == "Windows" else name
+    for candidate in (BUNDLED_NAMES.get(name, plain), plain):
+        if (RUNTIME_BIN_DIR / candidate).exists():
+            return str(RUNTIME_BIN_DIR / candidate)
 
     path = shutil.which(name)
     if path:
@@ -59,6 +61,13 @@ def find_tool(name: str) -> str:
         if matches:
             return matches[0]
     return name
+
+
+def ffprobe_beside(ffmpeg: str | Path) -> str:
+    """The ffprobe that belongs to this ffmpeg, under whichever name it was installed."""
+    ffmpeg = Path(ffmpeg)
+    beside = ffmpeg.with_name(ffmpeg.name.replace("ffmpeg", "ffprobe"))
+    return str(beside) if beside != ffmpeg and beside.is_file() else TOOLS.ffprobe
 
 
 class _ToolPaths:
@@ -93,9 +102,10 @@ class _ToolPaths:
         return self.get("deno")
 
     @property
-    def ffmpeg_dir(self) -> Optional[str]:
+    def ffmpeg_location(self) -> Optional[str]:
+        """What yt-dlp takes: the program itself, because it does not look for other names in a folder."""
         path = self.ffmpeg
-        return str(Path(path).parent) if _is_explicit_tool_path(path, "ffmpeg") else None
+        return path if _is_explicit_tool_path(path, "ffmpeg") else None
 
 
 TOOLS = _ToolPaths()
@@ -108,8 +118,8 @@ def get_env() -> dict[str, str]:
     extra_dirs: list[str] = []
     if RUNTIME_BIN_DIR.exists():
         extra_dirs.append(str(RUNTIME_BIN_DIR))
-    if TOOLS.ffmpeg_dir:
-        extra_dirs.append(TOOLS.ffmpeg_dir)
+    if TOOLS.ffmpeg_location:
+        extra_dirs.append(str(Path(TOOLS.ffmpeg_location).parent))
     deno_path = TOOLS.deno
     if _is_explicit_tool_path(deno_path, "deno"):
         extra_dirs.append(str(Path(deno_path).parent))

@@ -38,14 +38,14 @@ def load_caption_runtime(path):
     value = json.loads(raw, object_pairs_hook=_object, parse_constant=lambda _: (_ for _ in ()).throw(ValueError('Finite JSON required')))
     required = {'schema', 'purpose', 'display_name', 'profile', 'python', 'worker', 'ffmpeg', 'ffprobe',
                 'caption_projection_profile', 'assets_verified', 'observed_utc', 'limits'}
-    if not isinstance(value, dict) or type(value.get('schema')) is not int or value['schema'] not in (1, 2):
+    if not isinstance(value, dict) or type(value.get('schema')) is not int or value['schema'] not in (1, 2, 3):
         raise ValueError('Unsupported explicit caption runtime manifest')
-    if value['schema'] == 2:
+    if value['schema'] >= 2:
         required = required | {'vocabulary_hints'}
     if set(value) != required:
         raise ValueError('Unsupported explicit caption runtime manifest')
     hints = value.get('vocabulary_hints')
-    if value['schema'] == 2 and hints != 'faster-whisper.hotwords.v1':
+    if value['schema'] >= 2 and hints != 'faster-whisper.hotwords.v1':
         raise ValueError('Unsupported explicit vocabulary hint capability')
     def program(record):
         path, pin = record['path'], record['sha256']
@@ -75,6 +75,8 @@ def load_caption_runtime(path):
     rules = projection['rules']
     bounds = {'maxChars': (1,512), 'lines': (1,4), 'minDurationUs': (0,10000000),
               'maxDurationUs': (1,60000000), 'gapFrames': (0,60), 'breakPauseUs': (0,10000000)}
+    if value['schema'] == 3 and 'maxWords' in rules:
+        bounds['maxWords'] = (1, 16)
     if set(rules) != set(bounds) or any(type(rules[k]) is not int or not lo <= rules[k] <= hi for k,(lo,hi) in bounds.items()):
         raise ValueError('Explicit bounded caption wrapping rules required')
     settings = projection['defaultSettings']

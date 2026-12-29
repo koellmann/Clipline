@@ -8,7 +8,7 @@ from native.core.creator_library import Asset, LibraryError, RevisionConflict, _
 from native.core.durable_jobs import _reference
 from native.core.twitch_inbox import TwitchClip
 from native.services.caption_worker.evidence import digest
-from native.services.twitch_intake_client import PROFILE, classify_probe
+from native.services.twitch_intake_client import MOMENT_SOURCE_PROFILE, PROFILE, classify_probe
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,13 @@ class SavedSource:
     facts: dict
     duration_us: int
     ticket: str
+    slice_origin: dict | None = None
+
+
+@dataclass(frozen=True)
+class RangeRequired:
+    """The selected shared file is not a Moment source as it is, but a range of it can be converted."""
+    inspection: object
 
 
 @dataclass(frozen=True)
@@ -73,7 +80,7 @@ def read_artifact(directory, kind, reference):
     return value
 
 
-def validate_source_facts(facts):
+def validate_source_facts(facts, *, max_duration_us=PROFILE['max_duration_us']):
     require(isinstance(facts, dict) and set(facts) == {'container','duration','video','audio','native_compatibility'}
             and facts['native_compatibility'] is False,
             'The intake result has no supported verified source facts.')
@@ -89,7 +96,7 @@ def validate_source_facts(facts):
             for key,value in audio.items() if key != 'codec'}})
     try:
         normalized = classify_probe({'streams':streams, 'format':{
-            'format_name':facts['container'], 'duration':facts['duration']}})
+            'format_name':facts['container'], 'duration':facts['duration']}}, max_duration_us=max_duration_us)
     except ValueError as exc:
         raise LibraryError('The admitted intake facts do not match the supported file profile. This source cannot be prepared.') from exc
     require(normalized == facts, 'The intake source facts differ from the supported source contract.')
@@ -121,22 +128,40 @@ class SourceMomentPreparation:
         return operation(wait_seconds=5 if stop else 0)
 
     def inspect_local(self, asset_id):
+        """Return a PreparationContext, or RangeRequired when the file must be converted first."""
         self.workspace.require_background()
         self._local_sources.pop(asset_id,None)
+        from native.services.local_video_probe import LocalVideoProbe, OutsideMomentFormat
         with self.workspace._library() as library:
             asset = library.asset(asset_id)
-            require(asset.bytes <= PROFILE['max_bytes'], 'This local profile supports files up to 2 GiB.')
-            asset = library.verify_asset(asset_id)
-        if self.local_probe is None:
-            from native.services.local_video_probe import LocalVideoProbe
-            self.local_probe = LocalVideoProbe(python=self.python) if self.python is not None else LocalVideoProbe()
-        facts = self.local_probe.inspect_video(asset,self.workspace.directory/'local-source-inspection')
-        duration_us = validate_source_facts(facts)
+            direct = asset.bytes <= MOMENT_SOURCE_PROFILE['max_bytes']
+            if direct:
+                asset = library.verify_asset(asset_id)
+            slice_origin = library.source_slice(asset_id)
+        try:
+            if not direct:
+                raise OutsideMomentFormat('This file is larger than a Moment source.')
+            if self.local_probe is None:
+                self.local_probe = LocalVideoProbe(python=self.python) if self.python is not None else LocalVideoProbe()
+            facts = self.local_probe.inspect_video(asset,self.workspace.directory/'local-source-inspection')
+        except OutsideMomentFormat:
+            from native.services.vod_slicer import SliceError, inspect_recording
+            try:
+                return RangeRequired(inspect_recording(asset.path))
+            except SliceError as reason:
+                raise LibraryError(str(reason)) from None
+        duration_us = validate_source_facts(facts, max_duration_us=MOMENT_SOURCE_PROFILE['max_duration_us'])
         binding = {'kind':'local','asset_id':asset.id}
         ticket = digest({'binding':binding,'asset':asdict(asset),'facts':facts})
-        source = SavedSource(None,asset,binding,facts,duration_us,ticket)
+        source = SavedSource(None,asset,binding,facts,duration_us,ticket,slice_origin)
         self._local_sources[asset_id] = source
         return PreparationContext(source,self.workspace.page('kits'))
+
+    def add_slice(self, sliced):
+        """Register a converted range as a shared file, with where it came from."""
+        self.workspace.require_background()
+        with self.workspace._library() as library:
+            return library.register_source_slice(sliced.path, sliced.provenance)
 
     def _local_source(self, library, asset_id):
         require(not self.has_unsettled, 'Settle the original source inspection before creating a Moment.')

@@ -4,9 +4,12 @@ import threading
 import uuid
 
 from native.services.workspace_library import WorkspaceLibrary
+from native.services.abandoned_claims import release_abandoned_claims
+from native.services.failure_messages import download_failure
 from native.services.durable_twitch_intake import DurableTwitchIntake
 from native.services.durable_native_exports import ExportOwnershipError
 from native.services.twitch_publication import PublicationGuardError
+from native.services.twitch_intake_client import PROFILE, IntakeError
 
 
 @dataclass(frozen=True)
@@ -82,7 +85,7 @@ class WorkspaceIntakeController:
         except (ExportOwnershipError,PublicationGuardError) as error:
             self._retain(error)
             self._publish('pending','Source work needs attention. Retained resources must be stopped before closing Clipline.')
-        except BaseException:
+        except BaseException as error:
             # No exception carrying a live capability reaches WorkerJob's string signal.
             recovered=False
             if not self._active() and self._job is not None:
@@ -96,7 +99,8 @@ class WorkspaceIntakeController:
                             recovered=True
                 except Exception: pass
             if not recovered:
-                self._publish('failed','The source action did not finish. Check the saved source records before trying again.')
+                self._publish('failed',download_failure(str(error) if isinstance(error,IntakeError) else type(error).__name__,
+                    self.workspace.directory))
         finally:
             self._busy=False
             self._publish(self._view.state,self._view.message)
@@ -129,11 +133,11 @@ class WorkspaceIntakeController:
         elif result.error_code=='AUTH_REQUIRED':
             self._publish('authorization_required','Allow clip downloads for this channel, then choose Download source again.')
         elif result.error_code in ('UNSUPPORTED_SOURCE','DURATION_LIMIT'):
-            self._publish('unsupported','This source is outside the supported local intake profile.')
+            self._publish('unsupported',download_failure(result.error_code,self.workspace.directory))
         elif result.job['state']=='interrupted':
-            self._publish('interrupted','The source task is interrupted. It was not retried.')
+            self._publish('interrupted','The download stopped before Clipline could check the file. Restart Clipline, then download the clip again.')
         else:
-            self._publish('failed','The source could not be downloaded. No new source was registered.')
+            self._publish('failed',download_failure(result.error_code,self.workspace.directory))
 
     def download(self,clip_id,*,cancel):
         def operation():
@@ -146,12 +150,13 @@ class WorkspaceIntakeController:
             self._clip=clip_id; self._job=None
             with self.workspace._library() as library:
                 selected=library.twitch_clip(clip_id)
-                if selected.duration_us>180_000_000:
-                    self._publish('unsupported','This clip exceeds the local three-minute source limit.'); return
+                if selected.duration_us>PROFILE['max_duration_us']:
+                    self._publish('unsupported',f"This clip is longer than {PROFILE['max_duration_us']//60_000_000} minutes, the limit for a Twitch clip download."); return
                 owner=self._owner(library)
                 submitted=owner.submit(clip_id,idempotency_key=str(uuid.uuid4()))
                 if submitted.reused: self._accept(submitted,library); return
                 self._job=submitted.job
+                release_abandoned_claims(library.connection,self.workspace.directory)
                 self._accept(owner.run_next(cancel=cancel,job_id=submitted.job['id']),library)
         return self._run(operation)
 
@@ -163,6 +168,7 @@ class WorkspaceIntakeController:
                 current=library.jobs.job(self._job['id']); self._job=current
                 if current['state']!='queued':
                     self._publish('interrupted','This source task is no longer queued. It was not retried.'); return
+                release_abandoned_claims(library.connection,self.workspace.directory)
                 self._accept(self._owner(library).run_next(cancel=cancel,job_id=current['id']),library)
         return self._run(operation)
 

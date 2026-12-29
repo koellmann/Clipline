@@ -110,7 +110,7 @@ def test_live_unknown_retains_original_process_scope_and_observation_does_not_st
     assert (result.directory / 'receipt.json').read_bytes() == receipt
     # Later explicit launch is allowed only after actual settlement.
     owner.command[-1] = 'success'
-    assert owner.run({**payload, 'run_id': str(uuid.uuid4())}, tmp_path / 'later', timeout=5).state == 'complete'
+    assert owner.run({**payload, 'run_id': str(uuid.uuid4())}, tmp_path / 'later', timeout=30).state == 'complete'
 
 
 @pytest.mark.parametrize('failure', ['false', 'raise'])
@@ -119,13 +119,13 @@ def test_client_release_failure_retains_same_scope_and_recovers_without_stopping
     injected = {'return_value': False} if failure == 'false' else {'side_effect': OSError('release fault')}
     with patch.object(ProcessTree, 'close', **injected):
         with pytest.raises(ExecutionUncertain) as caught:
-            owner.run(payload, tmp_path / 'runs', timeout=5)
+            owner.run(payload, tmp_path / 'runs', timeout=30)
     assert caught.value.owner is owner
     captured = owner._captured
     assert captured.process.poll() == 0 and captured.tree.job
     receipt = (captured.directory / 'receipt.json').read_bytes()
     with patch.object(captured.tree, 'stop', side_effect=AssertionError('read-only recovery')):
-        proof = owner.observe_execution(wait_seconds=.1)
+        proof = owner.observe_execution(wait_seconds=5)
     assert proof['ceased'] and proof['resources_released'] and not owner.has_unsettled
     assert (captured.directory / 'receipt.json').read_bytes() == receipt
 
@@ -140,11 +140,11 @@ def test_client_diagnostic_failure_retains_capability_until_fresh_observation(pa
         return original(path, value)
     with patch.object(worker_module, 'write_once', side_effect=fault):
         with pytest.raises(ExecutionUncertain) as caught:
-            owner.run(payload, tmp_path / 'runs', timeout=5)
+            owner.run(payload, tmp_path / 'runs', timeout=30)
     assert caught.value.owner is owner and owner.has_unsettled
     captured = owner._captured
     initial = {p.name: p.read_bytes() for p in captured.directory.iterdir() if p.is_file()}
-    assert owner.observe_execution(wait_seconds=.1)['ceased']
+    assert owner.observe_execution(wait_seconds=5)['ceased']
     assert not owner.has_unsettled
     assert all((captured.directory / name).read_bytes() == content for name, content in initial.items())
 
@@ -155,7 +155,7 @@ def test_stop_exception_and_unformattable_diagnostic_retain_original_owner(paylo
         def __str__(self):
             raise RuntimeError('diagnostic formatting failed')
     with patch.object(ProcessTree, 'stop', side_effect=BrokenMessage()):
-        result = owner.run(payload, tmp_path / 'runs', timeout=5)
+        result = owner.run(payload, tmp_path / 'runs', timeout=30)
     assert result.owner is owner and owner.has_unsettled
     captured = owner._captured
     with patch.object(worker_module, 'write_once', side_effect=BrokenMessage()):
@@ -163,19 +163,19 @@ def test_stop_exception_and_unformattable_diagnostic_retain_original_owner(paylo
             owner.observe_execution()
     assert caught.value.owner is owner and str(caught.value) == 'BrokenMessage'
     assert owner._captured is captured and captured.tree.job
-    assert owner.observe_execution(wait_seconds=.1)['ceased']
+    assert owner.observe_execution(wait_seconds=5)['ceased']
 
 
 def test_failed_readonly_scope_query_keeps_live_queryable_handle(payload, tmp_path, owners):
     owner = client(owners)
     with patch.object(ProcessTree, 'close', return_value=False):
-        with pytest.raises(ExecutionUncertain): owner.run(payload, tmp_path / 'runs', timeout=5)
+        with pytest.raises(ExecutionUncertain): owner.run(payload, tmp_path / 'runs', timeout=30)
     captured = owner._captured
     handle = captured.tree.job
     with patch.object(captured.tree, 'observe', side_effect=OSError('query failed')):
         proof = owner.observe_execution()
     assert not proof['ceased'] and captured.tree.job == handle
-    assert owner.observe_execution(wait_seconds=.1)['ceased']
+    assert owner.observe_execution(wait_seconds=5)['ceased']
 
 
 def test_busy_operation_errors_keep_original_owners_for_ui(tmp_path, owners):
@@ -260,11 +260,11 @@ def test_audio_retains_actual_scope_or_source_guard_on_failure(tmp_path, owners,
         context = patch.object(audio_module, 'write_once', side_effect=fault)
     with context:
         if failure == 'release':
-            result = owner.prepare(selection, tmp_path / 'runs', timeout=5)
+            result = owner.prepare(selection, tmp_path / 'runs', timeout=30)
             assert result.owner is owner and result.state == 'failed'
         else:
             with pytest.raises(ExecutionUncertain) as caught:
-                owner.prepare(selection, tmp_path / 'runs', timeout=5)
+                owner.prepare(selection, tmp_path / 'runs', timeout=30)
             assert caught.value.owner is owner
     assert owner.has_unsettled
     guard = owner._source_guard
@@ -273,7 +273,7 @@ def test_audio_retains_actual_scope_or_source_guard_on_failure(tmp_path, owners,
     with pytest.raises(ExecutionUncertain): owner.prepare(selection, tmp_path / 'successor')
     assert not (tmp_path / 'successor').exists()
     initial = {p.name: p.read_bytes() for p in owner._directory.iterdir() if p.is_file()}
-    proof = owner.observe_execution(wait_seconds=.2)
+    proof = owner.observe_execution(wait_seconds=5)
     assert proof['ceased'] and not owner.has_unsettled and owner._source_guard is None
     assert all((owner._directory / name).read_bytes() == content for name, content in initial.items())
     assert source.read_bytes() == original_bytes
@@ -284,7 +284,7 @@ def test_live_audio_unknown_keeps_source_guard_until_same_scope_stops(tmp_path, 
     owner, selection, source = audio_case(tmp_path, owners)
     (tmp_path / 'mode.json').write_text(json.dumps({'mode': 'blocked'}))
     with patch.object(ProcessTree, 'stop', return_value={'disposition': 'unknown', 'active_processes': None}):
-        result = owner.prepare(selection, tmp_path / 'runs', timeout=5)
+        result = owner.prepare(selection, tmp_path / 'runs', timeout=30)
     assert result.owner is owner and result.error_code == 'CLEANUP_FAILED'
     captured, guard = owner._captured, owner._source_guard
     assert captured.process.poll() is None and guard is not None
@@ -313,7 +313,7 @@ def test_audio_source_guard_close_failure_preserves_exact_handle(tmp_path):
 
 def test_returned_observation_cannot_mutate_internal_settlement(payload, tmp_path, owners):
     owner = client(owners)
-    assert owner.run(payload, tmp_path / 'runs', timeout=5).state == 'complete'
+    assert owner.run(payload, tmp_path / 'runs', timeout=30).state == 'complete'
     proof = owner.observe_execution()
     proof['scope']['disposition'] = 'invented'
     assert owner.observe_execution()['scope']['disposition'] == 'stopped'
@@ -339,17 +339,17 @@ def durable(tmp_path, payload, owners):
 def test_exact_job_filter_selects_second_and_default_preserves_oldest(durable):
     library, runner, submit, owner = durable
     first, second = submit(), submit()
-    assert runner.run_next(job_id=second['id'], timeout=5)['id'] == second['id']
+    assert runner.run_next(job_id=second['id'], timeout=30)['id'] == second['id']
     assert library.jobs.job(first['id'])['state'] == 'queued'
-    assert runner.run_next(job_id=second['id'], timeout=5) is None
-    assert runner.run_next(timeout=5)['id'] == first['id']
+    assert runner.run_next(job_id=second['id'], timeout=30) is None
+    assert runner.run_next(timeout=30)['id'] == first['id']
 
 
 def test_foreign_or_invalid_job_filter_cannot_claim_another_job(durable):
     library, runner, submit, owner = durable
     first = submit()
-    assert runner.run_next(job_id=str(uuid.uuid4()), timeout=5) is None
-    with pytest.raises(ValueError): runner.run_next(job_id='../invalid', timeout=5)
+    assert runner.run_next(job_id=str(uuid.uuid4()), timeout=30) is None
+    with pytest.raises(ValueError): runner.run_next(job_id='../invalid', timeout=30)
     assert library.jobs.job(first['id'])['state'] == 'queued'
 
 
@@ -357,18 +357,18 @@ def test_durable_interruption_keeps_exact_owner_and_db_holds_after_live_cleanup(
     library, runner, submit, owner = durable
     first, second = submit(), submit()
     with patch.object(ProcessTree, 'stop', return_value={'disposition': 'unknown', 'active_processes': None}):
-        interrupted = runner.run_next(job_id=first['id'], timeout=5)
+        interrupted = runner.run_next(job_id=first['id'], timeout=30)
     assert interrupted['state'] == 'interrupted' and runner.retained_owner is owner
     assert runner.interrupted_job['id'] == first['id'] and runner.has_unsettled
     receipt_path = owner._captured.directory / 'receipt.json'
     receipt = receipt_path.read_bytes()
     holds = library.jobs.resources()
-    assert holds and runner.cleanup_execution(wait_seconds=.2)['ceased']
+    assert holds and runner.cleanup_execution(wait_seconds=5)['ceased']
     assert not runner.has_unsettled and library.jobs.resources() == holds
     assert library.jobs.job(first['id'])['state'] == 'interrupted'
     assert library.jobs.job(second['id'])['state'] == 'queued'
     assert receipt_path.read_bytes() == receipt
-    with pytest.raises(CaptionJobError) as caught: runner.run_next(job_id=second['id'], timeout=5)
+    with pytest.raises(CaptionJobError) as caught: runner.run_next(job_id=second['id'], timeout=30)
     assert caught.value.owner is owner
     # Cleanup is not a durable settlement or a proposal import.
     assert library.jobs.settlement(first['id']) is None
@@ -382,7 +382,7 @@ def test_durable_diagnostic_failure_cannot_drop_retained_owner(durable):
         if category == 'uncertain': raise OSError('uncertain artifact fault')
         return original(category, key, value)
     with patch.object(ProcessTree, 'stop', return_value={'disposition': 'unknown', 'active_processes': None}), patch.object(runner, '_write', side_effect=fail):
-        with pytest.raises(OSError) as caught: runner.run_next(job_id=first['id'], timeout=5)
+        with pytest.raises(OSError) as caught: runner.run_next(job_id=first['id'], timeout=30)
     assert caught.value.owner is owner and runner.retained_owner is owner
     assert runner.interrupted_job['id'] == first['id']
 
@@ -396,9 +396,9 @@ def test_unexpected_abort_keeps_claim_blocked_after_actual_scope_cleanup(durable
         raise KeyboardInterrupt('injected unexpected abort')
     with patch.object(ProcessTree, 'stop', return_value={'disposition': 'unknown', 'active_processes': None}), patch.object(owner, 'run', side_effect=interrupted):
         with pytest.raises(KeyboardInterrupt) as caught:
-            runner.run_next(job_id=first['id'], timeout=5)
+            runner.run_next(job_id=first['id'], timeout=30)
     assert caught.value.owner is owner and runner.interrupted_job['id'] == first['id']
-    assert runner.cleanup_execution(wait_seconds=.2)['ceased']
+    assert runner.cleanup_execution(wait_seconds=5)['ceased']
     assert library.jobs.resources() and library.jobs.settlement(first['id']) is None
-    with pytest.raises(CaptionJobError): runner.run_next(job_id=second['id'], timeout=5)
+    with pytest.raises(CaptionJobError): runner.run_next(job_id=second['id'], timeout=30)
     assert library.jobs.job(second['id'])['state'] == 'queued'

@@ -23,6 +23,14 @@ PATTERNS = {
 }
 
 
+TITLE_STYLES = (
+    ('reel', 'Signature Reel title'),
+    ('yellow_pill', 'Yellow hook + dark pill'),
+    ('yellow_clean', 'Yellow outlined hook (template)'),
+    ('classic', 'Classic white banner'),
+)
+
+
 @dataclass(frozen=True)
 class TitleDraft:
     kind: str
@@ -32,6 +40,7 @@ class TitleDraft:
     duration: float = 2.0
     placement: str = 'top'
     destination: str = ''
+    style: str = 'classic'
 
     def command_fields(self):
         rows={row[0]:row for row in PATTERNS.get(self.kind,())}
@@ -40,18 +49,23 @@ class TitleDraft:
         if not self.evidence_confirmed:
             raise ValueError('Confirm that this wording matches the footage before adding it.')
         if (not isinstance(self.text,str) or not self.text.strip() or len(self.text)>160
-                or any(ord(c)<32 or ord(c)==127 for c in self.text)):
+                or any((ord(c)<32 and c!='\n') or ord(c)==127 for c in self.text)):
             raise ValueError('Use one short plain-text title, up to 160 characters.')
-        if type(self.duration) not in (int,float) or not .25<=self.duration<=5 or self.placement not in ('top','bottom'):
-            raise ValueError('Choose 0.25–5 seconds and a top or bottom placement.')
+        if type(self.duration) not in (int,float) or not .25<=self.duration<=10 or self.placement not in ('top','upper_middle','bottom'):
+            raise ValueError('Choose 0.25–10 seconds and a top, upper-middle, or bottom placement.')
+        if self.style not in {style for style,_ in TITLE_STYLES}:
+            raise ValueError('Choose a supported title style.')
         destination=self.destination.strip()
         if self.recipe=='stream' and not destination:
             raise ValueError('Add the current channel link for the stream invitation.')
         if destination and (self.kind!='cta' or not destination.startswith('https://')
                 or len(destination)>2048 or any(c.isspace() or ord(c)<32 for c in destination)):
             raise ValueError('Use an explicit HTTPS destination for this CTA.')
-        return {'kind':self.kind,'recipe':self.recipe,'text':self.text,'evidence':rows[self.recipe][3],
-                'durationSeconds':self.duration,'placement':self.placement,'destination':destination or None}
+        fields = {'kind':self.kind,'recipe':self.recipe,'text':self.text,'evidence':rows[self.recipe][3],
+                  'durationSeconds':self.duration,'placement':self.placement,'destination':destination or None}
+        if self.style != 'classic':
+            fields['style'] = self.style
+        return fields
 
 
 @dataclass(frozen=True)

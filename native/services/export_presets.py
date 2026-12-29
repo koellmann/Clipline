@@ -156,5 +156,5 @@ def build_clip_export_args(
         "-pix_fmt", "yuv420p",
     ]
     if normalize_audio:
-        args.extend(["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"])
+        args.extend(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"])
     return args
