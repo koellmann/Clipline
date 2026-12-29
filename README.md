@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/License-AGPL_v3-blue">
 </p>
 
-> **Status: development preview.** The rebuild runs end to end on a development machine (Twitch intake, edit, captions, dual export), but it has no installer or release yet. The downloads on the [Releases](https://github.com/koellmann/Clipline/releases) page (up to v0.2.6) are the older app, before the rebuild.
+> **Status: Clipline 1.0.0 is packaged for Windows and has not been published.** The [Releases](https://github.com/koellmann/Clipline/releases) page still offers the classic app through v0.2.6.
 
 ---
 
@@ -79,7 +79,9 @@ Full attributions and licenses: [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.tx
 
 ## Running it
 
-There is no installer yet. Running from source on Windows needs Python 3.10+, FFmpeg on `PATH`, Git, and Rust 1.95+ with a C++ linker: either the Visual Studio C++ Build Tools, or the `x86_64-pc-windows-gnullvm` toolchain with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH` (this project is built and tested with the second one). The first build needs about 2 GB for source and takes 10 to 20 minutes.
+The local 1.0.0 build provides a Windows x64 installer and a portable ZIP. Both packages are unsigned. Windows SmartScreen may show a warning when you first open the installer or the portable app.
+
+Running from source on Windows needs Python 3.10+, FFmpeg on `PATH`, Git, and Rust 1.95+ with a C++ linker: either the Visual Studio C++ Build Tools, or the `x86_64-pc-windows-gnullvm` toolchain with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on `PATH` (this project is built and tested with the second one). The first build needs about 2 GB for source and takes 10 to 20 minutes.
 
 ```bash
 git clone https://github.com/koellmann/Clipline.git
