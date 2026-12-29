@@ -68,7 +68,7 @@ def resolve_workspace_manifests(
     if not resolved_captions and resolved_editor is not None:
         candidates = sorted(p for p in manifest_dir.glob('caption-*.json') if p.is_file())
         if candidates:
-            resolved_captions = tuple(candidates[:4])
+            resolved_captions = tuple(candidates)
 
     return WorkspaceManifests(
         editor=resolved_editor,

@@ -87,8 +87,8 @@ def load_caption_runtime(path):
 
 def configured_caption_runtimes(value):
     runtimes = tuple(value) if isinstance(value, (tuple, list)) else (value,)
-    if not 1 <= len(runtimes) <= 4:
-        raise ValueError('Configure between one and four local caption profiles.')
+    if not runtimes:
+        raise ValueError('Configure at least one local caption profile.')
     pins = [runtime.profile[1] for runtime in runtimes]
     if len(set(pins)) != len(pins):
         raise ValueError('Each configured caption profile must have a different identity.')
@@ -96,6 +96,6 @@ def configured_caption_runtimes(value):
 
 
 def load_caption_runtimes(paths):
-    if not 1 <= len(paths) <= 4:
-        raise ValueError('Configure between one and four local caption profiles.')
+    if not paths:
+        raise ValueError('Configure at least one local caption profile.')
     return configured_caption_runtimes(tuple(load_caption_runtime(path) for path in paths))
